@@ -42,7 +42,7 @@ The table below records metadata for the locked direct and transitive dependency
 | [cookie](https://www.npmjs.com/package/cookie/v/0.7.2) | 0.7.2 | MIT | runtime |
 | [cookie-signature](https://www.npmjs.com/package/cookie-signature/v/1.2.2) | 1.2.2 | MIT | runtime |
 | [cors](https://www.npmjs.com/package/cors/v/2.8.6) | 2.8.6 | MIT | runtime |
-| [cross-spawn](https://www.npmjs.com/package/cross-spawn/v/7.1.2) | 7.1.2 | MIT | runtime |
+| [cross-spawn](https://www.npmjs.com/package/cross-spawn/v/7.0.6) | 7.0.6 | MIT | runtime |
 | [debug](https://www.npmjs.com/package/debug/v/4.4.3) | 4.4.3 | MIT | runtime |
 | [depd](https://www.npmjs.com/package/depd/v/2.0.0) | 2.0.0 | MIT | runtime |
 | [dunder-proto](https://www.npmjs.com/package/dunder-proto/v/1.0.1) | 1.0.1 | MIT | runtime |

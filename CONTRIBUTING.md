@@ -1,6 +1,6 @@
 # 贡献说明
 
-欢迎贡献代码、测试和文档。当前公开整合版本为 0.1.2，包含内核 0.5.1 与工作台 1.3.3；系统要求 Node.js 24.2+。开始前先读根 README、`RELEASE_CHECKS.md` 和相关文档，确认版本与状态，再写改动。当前检查结果见 [RELEASE_CHECKS.md](RELEASE_CHECKS.md)。
+欢迎贡献代码、测试和文档。当前公开整合版本为 0.1.1，包含内核 0.5.1 与工作台 1.3.3；系统要求 Node.js 24.2+。开始前先读根 README、`RELEASE_CHECKS.md` 和相关文档，确认版本与状态，再写改动。当前检查结果见 [RELEASE_CHECKS.md](RELEASE_CHECKS.md)。
 
 开发时使用锁文件安装依赖，例如 `npm ci --ignore-scripts`，然后按改动范围运行 `npm test`、`npm run test:workbench`、`npm run check:release`。Windows Node 24.18.1 上，65 项核心/MCP/真实 DSH 宿主测试、22 项工作台场景、19 项只读入口场景均通过；`npm audit`（含开发依赖）报告 0 个已知漏洞。请记录实际执行的命令和验收证据，不要只写“应该通过”。
 

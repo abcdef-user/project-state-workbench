@@ -2,15 +2,7 @@
 
 Project State Workbench 是一个本地项目状态工作台。它把任务、验收条件、决策、文件观察结果和操作记录保存成可核对的结构化状态，让使用者在网页里查看和修改，也让 AI 通过工具登记自己的工作。这让不同对话共享项目状态与行为动机，从而形成跨对话、去中心化的组织结构。
 
-当前开源整合版本为 `0.1.2`，包含源内核 `0.5.1` 与 Windows 工作台 `1.3.3`。功能和接口仍会继续更新。
-
-## 下载与安装
-
-- **Codex + 网页工作台** · [下载 Windows x64 安装包](https://github.com/abcdef-user/project-state-workbench/releases/download/v0.1.2/Project-State-Workbench-Setup-v0.1.2-windows-x64.exe)。先安装 Codex，再双击安装包。重启 Codex 后，在新对话选择「共享状态」。开始菜单里的「共享状态工作台」可以打开网页。安装包内置 Node.js 和运行依赖。
-- **DeepSeek Harness Desktop** · [下载 Windows x64 安装包](https://github.com/abcdef-user/project-state-workbench/releases/download/v0.1.2/Project-State-Workbench-DSH-Setup-v0.3.1-windows-x64.exe)。完全退出 DSH 后双击安装包，重开 DSH 后在会话输入 `/shared on`。
-- **DeepSeek Harness Web / WSL** · [下载插件包（.tgz）](https://github.com/abcdef-user/project-state-workbench/releases/download/v0.1.2/dsh-shared-state-0.3.1.tgz)，在 DSH 插件管理器中添加文件。
-
-[安装说明](installer/README.md) · [发布记录与 SHA-256](https://github.com/abcdef-user/project-state-workbench/releases/tag/v0.1.2)
+当前开源整合版本为 `0.1.1`，包含源内核 `0.5.1` 与 Windows 工作台 `1.3.3`。功能和接口仍会继续更新。
 
 ## 它的意义
 
@@ -21,7 +13,7 @@ Project State Workbench 是一个本地项目状态工作台。它把任务、�
 
 支持MCP的Agent大部分均可接入，对dsh有专门适配器。
 
-## 从源码运行
+## 快速开始
 
 需要 Node.js `24.2.0` 或更高版本。开发环境使用 `24.18.1` 实测；安装依赖使用仓库锁文件：
 

@@ -4,17 +4,9 @@ Project State Workbench keeps project state in a form that can survive between c
 
 It does not scan a folder and infer the whole project. Opening a directory only exposes whatever structured state has already been recorded for that workspace.
 
-This repository integrates version `0.1.2`, with kernel `0.5.1` and Windows workbench `1.3.3`. Interfaces may evolve.
+This repository integrates version `0.1.1`, with kernel `0.5.1` and Windows workbench `1.3.3`. This is an initial source release; interfaces may evolve.
 
-## Download and install
-
-- **Codex and the browser workbench** · [Download the Windows x64 installer](https://github.com/abcdef-user/project-state-workbench/releases/download/v0.1.2/Project-State-Workbench-Setup-v0.1.2-windows-x64.exe). Double-click it on a PC with Codex installed. Restart Codex and select **共享状态** in a new conversation. Open **共享状态工作台** from the Start menu to launch the workbench. Node.js and runtime dependencies are bundled.
-- **DeepSeek Harness Desktop** · [Download the Windows x64 installer](https://github.com/abcdef-user/project-state-workbench/releases/download/v0.1.2/Project-State-Workbench-DSH-Setup-v0.3.1-windows-x64.exe). Exit DSH before running setup. Reopen it and enter `/shared on` in a conversation.
-- **DeepSeek Harness Web / WSL** · [Download the plugin package (.tgz)](https://github.com/abcdef-user/project-state-workbench/releases/download/v0.1.2/dsh-shared-state-0.3.1.tgz) and add it in the DSH plugin manager.
-
-[Installation guide](installer/README.md) · [Release notes and SHA-256](https://github.com/abcdef-user/project-state-workbench/releases/tag/v0.1.2)
-
-## Run from source
+## Quick Start
 
 Node.js `24.2.0` or newer is required. The development environment was tested with `24.18.1`.
 

@@ -1,6 +1,6 @@
 # 架构说明
 
-Project State Workbench 0.1.2 由源内核 0.5.1、MCP/CLI 服务、可选 DSH 适配和 Windows 工作台 1.3.3 组成。`core/` 提供与宿主无关的 SQLite 状态内核，保存任务与验收条件、认领、决策、文件观察、操作结果和事件历史。`server/` 提供 MCP stdio 入口 `server/src/mcp-server.js` 与 JSON CLI。`dsh/` 是可选适配层。`workbench/app/` 是本地网页工作台和 Windows 启动入口。
+Project State Workbench 0.1.1 由源内核 0.5.1、MCP/CLI 服务、可选 DSH 适配和 Windows 工作台 1.3.3 组成。`core/` 提供与宿主无关的 SQLite 状态内核，保存任务与验收条件、认领、决策、文件观察、操作结果和事件历史。`server/` 提供 MCP stdio 入口 `server/src/mcp-server.js` 与 JSON CLI。`dsh/` 是可选适配层。`workbench/app/` 是本地网页工作台和 Windows 启动入口。
 
 数据以工作区为边界：每个工作区使用独立 SQLite，同一共享根目录可包含多个工作区，但不是一张全局数据库。人通过网页编辑状态，AI 通过 MCP 会话读取摘要并登记任务、决策、观察和操作；两类入口必须指向同一 `storageRoot`/`PROJECT_STATE_ROOT` 才共享记录。网页每 15 秒轮询，不提供服务器推送。写入带版本号，用于发现并发修改冲突；版本号不是权限系统。SQLite 历史可帮助核对，但不是防篡改审计。
 
