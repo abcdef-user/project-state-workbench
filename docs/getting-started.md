@@ -1,10 +1,16 @@
 # 快速上手
 
-Project State Workbench 是本地项目状态工作台。当前公开整合版 0.1.1，内核 0.5.1，Windows 工作台 1.3.3。系统要求 Node.js 24.2.0 或更高；开发与回归在 Windows Node 24.18.1 上完成。公开源码见 [GitHub 仓库](https://github.com/abcdef-user/project-state-workbench)。此版本提供源码，不提供预编译安装包。
+Project State Workbench 是本地项目状态工作台。当前公开整合版 0.1.2，内核 0.5.1，Windows 工作台 1.3.3。源码运行需要 Node.js 24.2.0 或更高；开发与回归在 Windows Node 24.18.1 上完成。公开源码见 [GitHub 仓库](https://github.com/abcdef-user/project-state-workbench)。
 
 ## 安装与启动
 
-在源码目录执行 `npm ci --ignore-scripts`，再用 `npm start`。锁文件安装路径可复现；`--ignore-scripts` 跳过依赖生命周期脚本，适合当前回归。Windows 也可双击根目录 `启动工作台.cmd`；找不到合适 Node 时它会提示，不会自动下载运行时。可选运行 `powershell -File workbench/build-launcher.ps1` 在本机编译 GUI 启动器；仓库未分发 `node.exe` 或 exe。
+在 Windows x64 上，已安装 Codex 的用户可双击 [Codex + 工作台安装包](https://github.com/abcdef-user/project-state-workbench/releases/download/v0.1.2/Project-State-Workbench-Setup-v0.1.2-windows-x64.exe)。安装完成后重启 Codex，在新对话选择「共享状态」。开始菜单中的「共享状态工作台」会打开网页。安装包内置 Node.js 和依赖，并为两者配置同一共享目录。
+
+DSH 用户可选择 [Windows Desktop 安装包](https://github.com/abcdef-user/project-state-workbench/releases/download/v0.1.2/Project-State-Workbench-DSH-Setup-v0.3.1-windows-x64.exe) 或 [Web / WSL 插件包](https://github.com/abcdef-user/project-state-workbench/releases/download/v0.1.2/dsh-shared-state-0.3.1.tgz)。更多步骤见 [安装说明](../installer/README.md)。
+
+### 从源码运行
+
+在源码目录执行 `npm ci --ignore-scripts`，再用 `npm start`。锁文件安装路径可复现；`--ignore-scripts` 跳过依赖生命周期脚本，适合当前回归。Windows 也可双击根目录 `启动工作台.cmd`；找不到合适 Node 时它会提示，不会自动下载运行时。可选运行 `powershell -File workbench/build-launcher.ps1` 在本机编译 GUI 启动器；预编译安装包可在 GitHub Releases 下载。
 
 `npm start` 会读取本地配置并打开系统浏览器；默认编辑入口为 `127.0.0.1:8769`。端口占用时启动器会尝试避让；同一数据目录已有实例时会复用。非 Windows 或需要前台调试时运行 `npm run serve`，然后手动打开输出中打印的 URL。系统文件夹按钮和 WSL 集成仅适用于 Windows，不宣称完整跨平台支持。
 

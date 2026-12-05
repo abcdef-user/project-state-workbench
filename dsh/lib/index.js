@@ -13,6 +13,7 @@
  *
  * @module dsh-shared-state
  */
+import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { StateError } from 'project-shared-state-core/store';
@@ -29,14 +30,13 @@ export {
 export const name = 'shared-state';
 export const inject = ['tools', 'systemPrompt'];
 
+const previousDataRoot = join(homedir(), '.local', 'share', 'project-state-workbench', 'dsh', 'workspaces');
+const windowsDataRoot = join(process.env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local'),
+  'ProjectStateWorkbench', 'data', 'workspaces');
+
 const CONFIG_DEFAULTS = {
-  /**
-   * This harness's PARTITION root — deliberately NOT the Codex plugin's
-   * PROJECT_STATE_ROOT. Two adapters share state only when they point at the
-   * same root; this deployment splits them (Codex = research, DSH = review) so
-   * neither harness can bump the other's project revisions. See dsh/README.md.
-   */
-  dataRoot: join(homedir(), '.local', 'share', 'project-state-workbench', 'dsh', 'workspaces'),
+  // Match the Windows workbench install while retaining existing DSH databases.
+  dataRoot: process.platform === 'win32' && !existsSync(previousDataRoot) ? windowsDataRoot : previousDataRoot,
   /** Whether EVERY session may use shared state without `/shared on`. */
   enabledByDefault: false,
   /** Preset ids whose sessions start enabled. Naming one IS the per-conversation opt-in. */
