@@ -1,6 +1,6 @@
 # 快速上手
 
-Project State Workbench 是本地项目状态工作台。当前公开整合版 0.1.3，内核 0.5.1，Windows 工作台 1.3.3。源码运行需要 Node.js 24.2.0 或更高；开发与回归在 Windows Node 24.18.1 上完成。公开源码见 [GitHub 仓库](https://github.com/abcdef-user/project-state-workbench)。
+Project State Workbench 是本地项目状态工作台。当前公开整合版 0.1.4，内核 0.5.1，Windows 工作台 1.3.3。源码运行需要 Node.js 24.2.0 或更高；开发与回归在 Windows Node 24.18.1 上完成。公开源码见 [GitHub 仓库](https://github.com/abcdef-user/project-state-workbench)。
 
 ## 安装与启动
 

@@ -4,7 +4,7 @@ Project State Workbench keeps project state in a form that can survive between c
 
 It does not scan a folder and infer the whole project. Opening a directory only exposes whatever structured state has already been recorded for that workspace.
 
-This repository integrates version `0.1.3`, with kernel `0.5.1` and Windows workbench `1.3.3`. Interfaces may evolve.
+This repository integrates version `0.1.4`, with kernel `0.5.1` and Windows workbench `1.3.3`. Interfaces may evolve.
 
 ## Download and install
 

@@ -31,7 +31,7 @@ const router = new WorkspaceStoreRouter({
 const EMIT_STRUCTURED_CONTENT = process.env.PROJECT_STATE_STRUCTURED_CONTENT === "1";
 
 const server = new McpServer(
-  { name: "project-shared-state", version: "0.5.0" },
+  { name: "project-shared-state", version: "0.5.2" },
   {
     // Keep this SHORT. The host prepends the server instructions to EVERY tool
     // description, so a long paragraph is paid once per tool per catalog dump

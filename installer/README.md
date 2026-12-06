@@ -30,7 +30,7 @@ DSH 安装包包含插件和 SQLite 内核。新装的 Windows DSH 和 Windows �
 
 ```powershell
 python installer/build.py --node .\node.exe --node-license .\LICENSE.node --node-checksums .\SHASUMS256.txt
-python installer/verify.py dist/Project-State-Workbench-Setup-v0.1.3-windows-x64.exe
+python installer/verify.py dist/Project-State-Workbench-Setup-v0.1.4-windows-x64.exe
 ```
 
 验证脚本使用临时资料目录和实际 Codex 后台，检查重复安装、既有配置保留、MCP 工具发现以及工作台读取 MCP 写入的记录。它通过回环端口测试本地工作台。

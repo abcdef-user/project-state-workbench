@@ -52,6 +52,11 @@ test("MCP server exposes the shared-state tools", async (t) => {
   });
   await client.connect(transport);
 
+  assert.deepEqual(client.getServerVersion(), {
+    name: "project-shared-state",
+    version: "0.5.2",
+  });
+
   const prompts = await client.listPrompts();
   assert.deepEqual(prompts.prompts.map(({ name }) => name).sort(), [
     "shared_off", "shared_on", "shared_status",
