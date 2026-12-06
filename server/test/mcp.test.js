@@ -52,6 +52,20 @@ test("MCP server exposes the shared-state tools", async (t) => {
   });
   await client.connect(transport);
 
+  const prompts = await client.listPrompts();
+  assert.deepEqual(prompts.prompts.map(({ name }) => name).sort(), [
+    "shared_off", "shared_on", "shared_status",
+  ]);
+  for (const [name, tool] of [
+    ["shared_on", "project_open_session"],
+    ["shared_off", "project_close_session"],
+    ["shared_status", "project_get_surface"],
+  ]) {
+    const result = await client.getPrompt({ name });
+    assert.equal(result.messages[0].role, "user");
+    assert.ok(result.messages[0].content.text.includes(tool));
+  }
+
   const tools = await client.listTools();
   assert.ok(tools.tools.some((tool) => tool.name === "project_open_session"));
   assert.ok(tools.tools.some((tool) => tool.name === "project_close_session"));

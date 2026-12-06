@@ -13,6 +13,7 @@
  *
  * @module dsh-shared-state
  */
+import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { StateError } from 'project-shared-state-core/store';
@@ -29,14 +30,13 @@ export {
 export const name = 'shared-state';
 export const inject = ['tools', 'systemPrompt'];
 
+const previousDataRoot = join(homedir(), '.local', 'share', 'project-state-workbench', 'dsh', 'workspaces');
+const windowsDataRoot = join(process.env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local'),
+  'ProjectStateWorkbench', 'data', 'workspaces');
+
 const CONFIG_DEFAULTS = {
-  /**
-   * This harness's PARTITION root — deliberately NOT the Codex plugin's
-   * PROJECT_STATE_ROOT. Two adapters share state only when they point at the
-   * same root; this deployment splits them (Codex = research, DSH = review) so
-   * neither harness can bump the other's project revisions. See dsh/README.md.
-   */
-  dataRoot: join(homedir(), '.local', 'share', 'project-state-workbench', 'dsh', 'workspaces'),
+  // Match the Windows workbench install while retaining existing DSH databases.
+  dataRoot: process.platform === 'win32' && !existsSync(previousDataRoot) ? windowsDataRoot : previousDataRoot,
   /** Whether EVERY session may use shared state without `/shared on`. */
   enabledByDefault: false,
   /** Preset ids whose sessions start enabled. Naming one IS the per-conversation opt-in. */
@@ -109,6 +109,7 @@ const ANY = (description) => ({ description });
 const ARR = (description, items = {}) => ({ type: 'array', items, description });
 
 const PROJECT = S('Project id inside this workspace. Defaults to the workspace directory name.');
+const WORKSPACE = S("Absolute path of another workspace to address; defaults to this conversation's workspace (or its /shared workspace declaration).");
 const TASK = S('Task id.');
 const REVISION = N('Project revision read from the last surface; writes fail with REVISION_CONFLICT when it moved.');
 const TASK_VERSION = N('Task version read from the last surface.');
@@ -119,7 +120,7 @@ const TOOLS = [
     name: 'shared_state_surface',
     description: 'Read the bounded shared-state surface for this workspace: tasks, observed artifacts, operations, decisions, and recent events. Always read it before starting work another conversation may have begun. Follow pagination with the offsets returned per collection and pass the first page revision as expectedRevision.',
     properties: {
-      projectId: PROJECT, taskId: TASK,
+      projectId: PROJECT, workspaceRoot: WORKSPACE, taskId: TASK,
       limit: N('Rows per collection, 1-100 (default 20).'),
       recentEventLimit: N('Recent events, 1-200 (default 30).'),
       offsets: ANY('Per-collection offsets from the previous page.'),
@@ -131,7 +132,7 @@ const TOOLS = [
     name: 'shared_state_apply',
     description: 'PREFER THIS: apply several shared-state operations in ONE tool call, in order. Reads (`surface`, `getOperation`) and writes may mix, and later operations see earlier ones. Every separate tool call is another model request that re-sends the whole conversation, so a nine-operation registration split across nine calls costs roughly nine times one batched call. The batch is one transaction with one `expectedRevision` check; a failing operation rolls it back unless `continueOnError` is set. Read the state, register the work, and verify the result in a single round trip.',
     properties: {
-      projectId: PROJECT,
+      projectId: PROJECT, workspaceRoot: WORKSPACE,
       expectedRevision: REVISION,
       continueOnError: B('Report a failing operation in place and keep going, instead of rolling the whole batch back.'),
       ops: {
@@ -154,7 +155,7 @@ const TOOLS = [
     name: 'shared_state_create_task',
     description: 'Create or refresh a task in shared state with explicit acceptance criteria, so another conversation can continue it.',
     properties: {
-      projectId: PROJECT, taskId: TASK,
+      projectId: PROJECT, workspaceRoot: WORKSPACE, taskId: TASK,
       goal: S('What the task must achieve, one line.'),
       acceptanceCriteria: ARR('Conditions that must hold before completion.', { type: 'string' }),
       expectedRevision: REVISION,
@@ -166,7 +167,7 @@ const TOOLS = [
     name: 'shared_state_claim_task',
     description: 'Claim a task for this conversation. Conflicting claims are rejected; release it when you stop working.',
     properties: {
-      projectId: PROJECT, taskId: TASK,
+      projectId: PROJECT, workspaceRoot: WORKSPACE, taskId: TASK,
       expectedRevision: REVISION, expectedTaskVersion: TASK_VERSION,
     },
     required: ['taskId'],
@@ -176,7 +177,7 @@ const TOOLS = [
     name: 'shared_state_release_task',
     description: "Release a claimed task with a reason. Recovering another actor's abandoned claim needs force plus the observed expectedTaskVersion.",
     properties: {
-      projectId: PROJECT, taskId: TASK,
+      projectId: PROJECT, workspaceRoot: WORKSPACE, taskId: TASK,
       reason: S('Why the task is being released.'),
       force: B('Release a claim held by another actor.'),
       expectedRevision: REVISION, expectedTaskVersion: TASK_VERSION,
@@ -188,7 +189,7 @@ const TOOLS = [
     name: 'shared_state_observe_artifact',
     description: 'Record an observed file or artifact version with its content hash. Observing a changed hash marks operations against the old version stale.',
     properties: {
-      projectId: PROJECT, taskId: TASK,
+      projectId: PROJECT, workspaceRoot: WORKSPACE, taskId: TASK,
       path: S('Workspace-relative or absolute path.'),
       contentHash: S('Hash of the observed content (e.g. sha256).'),
       summary: S('One line describing the change.'),
@@ -201,7 +202,7 @@ const TOOLS = [
     name: 'shared_state_record_operation',
     description: 'Record a side-effecting operation. Record started first, then advance the SAME operationId with the same tool/target/args to succeeded or failed. Equivalent successful operations are reused instead of rerun; oversized results are spilled to a file whose path is returned as resultRef.',
     properties: {
-      projectId: PROJECT, taskId: TASK,
+      projectId: PROJECT, workspaceRoot: WORKSPACE, taskId: TASK,
       tool: S('Tool or command name.'),
       target: S('What the operation acts on (usually a path).'),
       status: { type: 'string', enum: ['started', 'succeeded', 'failed'], description: 'Lifecycle state.' },
@@ -220,7 +221,7 @@ const TOOLS = [
     name: 'shared_state_record_decision',
     description: 'Record a decision other conversations must respect. Accepting a decision requires evidence.',
     properties: {
-      projectId: PROJECT, taskId: TASK,
+      projectId: PROJECT, workspaceRoot: WORKSPACE, taskId: TASK,
       subject: S('What the decision is about.'),
       decision: S('The decision, one line.'),
       evidence: ARR('Proof supporting the decision.'),
@@ -235,7 +236,7 @@ const TOOLS = [
     name: 'shared_state_complete_task',
     description: 'Complete a task. Rejected unless the evidence covers every acceptance criterion.',
     properties: {
-      projectId: PROJECT, taskId: TASK,
+      projectId: PROJECT, workspaceRoot: WORKSPACE, taskId: TASK,
       evidence: ARR('One entry per acceptance criterion: the criterion string, or {criterion, proof}.'),
       expectedRevision: REVISION, expectedTaskVersion: TASK_VERSION,
     },
@@ -244,9 +245,9 @@ const TOOLS = [
   },
   {
     name: 'shared_state_status',
-    description: 'Report whether shared state is on for this conversation, which workspace store and project it uses, and the current revision and record counts. Pass projectId to inspect another project in the same workspace.',
-    properties: { projectId: PROJECT },
-    run: (service, caller, args) => service.status({ ...caller, projectId: args.projectId }),
+    description: 'Report whether shared state is on for this conversation, which workspace store and project it uses, and the current revision and record counts. Pass projectId or workspaceRoot to inspect another project or workspace.',
+    properties: { projectId: PROJECT, workspaceRoot: WORKSPACE },
+    run: (service, caller, args) => service.status(caller, args),
   },
 ];
 
@@ -261,6 +262,21 @@ async function guarded(run) {
     if (error instanceof StateError) throw new Error(`${error.code}: ${error.message}`);
     throw error;
   }
+}
+
+/**
+ * Strip one layer of matching quotes, so `/shared project ""` really clears the
+ * declaration instead of creating a project literally named `""`.
+ *
+ * @param value - raw command tail.
+ * @returns the unquoted text.
+ */
+function unquote(value) {
+  const text = String(value ?? '').trim();
+  if (text.length < 2) return text;
+  const first = text[0];
+  if ((first === '"' || first === "'") && text.endsWith(first)) return text.slice(1, -1);
+  return text;
 }
 
 /**
@@ -356,8 +372,8 @@ export function apply(ctx, config) {
   ctx.inject(['commands'], (commandCtx) => {
     commandCtx.commands.register({
       name: 'shared',
-      description: "Turn cross-conversation shared state on or off, or declare this conversation's project",
-      input: { hint: '[on|off|status|project [name]]' },
+      description: "Turn cross-conversation shared state on or off, declare this conversation's project, or address another workspace's state",
+      input: { hint: '[on|off|status|project [name]|workspace [path]]' },
       handler: ({ agent, rawInput }) => {
         const session = agent?.session;
         if (!session) return { kind: 'error', text: '/shared requires a session.' };
@@ -369,18 +385,57 @@ export function apply(ctx, config) {
         // workspace holds many independent projects; the declaration only sets
         // the default, and a tool call's own projectId still overrides it.
         if (action === 'project') {
-          const name = rest.join(' ').trim();
-          if (name === '') {
+          const rawText = rest.join(' ').trim();
+          if (rawText === '') {
             const caller = callerOfAgent(agent);
-            const current = service.projectOf(caller);
+            const declared = service.declaredProjectOf(caller);
             const status = service.status(caller);
-            return { kind: 'success', text: current === null
-              ? `本会话未声明项目；默认落到工作区目录名（当前为 ${status.projectId ?? '未知'}）。`
-              : `本会话项目：${current}（库内 projectId=${status.projectId ?? '未知'}）。` };
+            const effective = status.projectId ?? status.declaredProject ?? status.target?.projectId ?? '未知';
+            const source = status.configuredProject === null ? '' : `（配置 projectId=${status.configuredProject}）`;
+            return { kind: 'success', text: declared === null
+              ? `本会话未声明项目；默认 ${effective}${source}。`
+              : `本会话项目：${declared}（库内 projectId=${effective}）。` };
+          }
+          const name = unquote(rawText);
+          if (name === '') {
+            service.setProject(session.id, null);
+            digests.delete(session.id);
+            return { kind: 'success', text: '已清除项目声明；使用已配置的项目或工作区目录名。' };
           }
           const resolved = service.setProject(session.id, name);
           digests.delete(session.id);
           return { kind: 'success', text: `本会话项目已设为 ${resolved}。之后的读写默认落在它；工具参数仍可临时覆盖。` };
+        }
+
+        // `/shared workspace [path]` pins this conversation to somebody else's
+        // ledger. One workspace holds many projects AND one conversation may
+        // address many workspaces: the declaration only sets the default, and a
+        // tool call's own workspaceRoot still overrides it for that call.
+        if (action === 'workspace') {
+          const rawText = rest.join(' ').trim();
+          if (rawText === '') {
+            const status = service.status(callerOfAgent(agent));
+            return {
+              kind: 'success',
+              text: status.declaredWorkspace === null
+                ? `本会话未声明工作区；使用会话自己的目录 ${status.sessionWorkspace ?? '（未知）'}。\n将落到的库：${status.target?.workspace?.workspaceId ?? '（无法解析）'} · projectId=${status.target?.projectId ?? '未知'}${status.enabled ? '' : '（共享状态关着，/shared on 后才建库）'}\n声明别的库：/shared workspace <绝对路径>`
+                : `本会话工作区：${status.declaredWorkspace}\n会话自己的目录：${status.sessionWorkspace ?? '（未知）'}\n当前库：${status.workspace?.workspaceId ?? status.target?.workspace?.workspaceId ?? '未打开'} · projectId=${status.projectId ?? status.target?.projectId ?? '未知'}\n清除：/shared workspace ""`,
+            };
+          }
+          const raw = unquote(rawText);
+          if (raw === '') {
+            service.setWorkspace(session.id, null);
+            digests.delete(session.id);
+            return { kind: 'success', text: `已清除工作区声明；回到会话自己的目录 ${session.header.cwd ?? '（未知）'}。` };
+          }
+          let resolved;
+          try {
+            resolved = service.setWorkspace(session.id, raw);
+          } catch (error) {
+            return { kind: 'error', text: `${error.code ?? 'ERROR'}: ${error.message}` };
+          }
+          digests.delete(session.id);
+          return { kind: 'success', text: `本会话工作区已设为 ${resolved}。之后的读写默认落在这个库；工具参数 workspaceRoot 仍可临时覆盖。` };
         }
 
         if (action === 'on') {
@@ -398,7 +453,7 @@ export function apply(ctx, config) {
           const status = service.status({ sessionId: session.id, cwd: session.header.cwd });
           return { kind: 'success', text: JSON.stringify(status, null, 2) };
         }
-        return { kind: 'error', text: 'Usage: /shared [on|off|status|project [name]]' };
+        return { kind: 'error', text: 'Usage: /shared [on|off|status|project [name]|workspace [path]]' };
       },
     });
   });

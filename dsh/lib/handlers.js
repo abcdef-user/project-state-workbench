@@ -9,10 +9,10 @@
  *
  * @module dsh-shared-state/handlers
  */
-import { mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join } from 'node:path';
 import { BATCH_MAX_OPS, BATCH_OPS, StateError } from 'project-shared-state-core/store';
-import { WorkspaceStoreRouter } from 'project-shared-state-core/workspace-store';
+import { describeWorkspace, WorkspaceStoreRouter } from 'project-shared-state-core/workspace-store';
 
 /** Hard ceiling for the injected digest, in UTF-16 code units. */
 export const DIGEST_MAX_CHARS = 1200;
@@ -217,11 +217,30 @@ export function buildPolicySection() {
   ].join('\n');
 }
 
+/** Validate a workspace path handed in by a command or a tool call. */
+function requireAbsoluteDirectory(value) {
+  const text = String(value ?? '').trim();
+  if (text === '') throw new StateError('INVALID_INPUT', 'workspaceRoot must not be empty');
+  if (!isAbsolute(text)) {
+    throw new StateError('INVALID_INPUT', `workspaceRoot must be an absolute path: ${text}`);
+  }
+  let stat;
+  try {
+    stat = statSync(text);
+  } catch {
+    throw new StateError('WORKSPACE_NOT_FOUND', `workspace does not exist: ${text}`);
+  }
+  if (!stat.isDirectory()) throw new StateError('WORKSPACE_NOT_FOUND', `workspace is not a directory: ${text}`);
+  return text;
+}
+
 /** Resolve one caller's workspace-scoped store and project id. */
 export class SharedStateService {
   #router;
   #config;
   #enabled = new Map();
+  /** Per-session workspace declarations; absent means "the session's own directory". */
+  #workspaces = new Map();
 
   /**
    * @param config - data root, default enablement, project id, spill threshold, mirror settings.
@@ -252,6 +271,40 @@ export class SharedStateService {
   /** Resolve a caller's project id WITHOUT opening the store: session > config > workspace name. */
   projectOf(caller) {
     return caller?.projectId ?? this.#projects.get(caller?.sessionId) ?? this.#config.projectId ?? null;
+  }
+
+  /**
+   * Declare the workspace this conversation addresses.
+   *
+   * The session's own project directory is the default. Declaring another one is
+   * what lets ONE conversation work on a ledger owned by a different folder —
+   * the same freedom `projectId` already gives inside one workspace. `null` or
+   * `''` clears the declaration; a tool call's own `workspaceRoot` still wins for
+   * that call only.
+   *
+   * @param sessionId - the declaring conversation.
+   * @param rootPath - absolute existing directory, or null/'' to clear.
+   * @returns the resolved declaration, or null when cleared.
+   */
+  setWorkspace(sessionId, rootPath) {
+    if (sessionId === undefined || sessionId === null) return null;
+    if (rootPath === null || rootPath === undefined || rootPath === '') {
+      this.#workspaces.delete(sessionId);
+      return null;
+    }
+    const resolved = requireAbsoluteDirectory(rootPath);
+    this.#workspaces.set(sessionId, resolved);
+    return resolved;
+  }
+
+  /** Resolve a caller's declared workspace WITHOUT opening the store. */
+  workspaceOf(caller) {
+    return this.#workspaces.get(caller?.sessionId) ?? null;
+  }
+
+  /** The PROJECT this conversation declared itself, ignoring config and defaults. */
+  declaredProjectOf(caller) {
+    return this.#projects.get(caller?.sessionId) ?? null;
   }
 
   /** Release every open SQLite handle. */
@@ -293,13 +346,26 @@ export class SharedStateService {
     return caller;
   }
 
-  #open(caller) {
+  /**
+   * Resolve the store this call reads and writes.
+   *
+   * Workspace precedence, mirroring projectId: the call's own `workspaceRoot` >
+   * this conversation's `/shared workspace` declaration > the session's directory.
+   * Whatever wins also decides the DEFAULT project (that workspace's directory
+   * name) and where the read-only mirror lands, so a cross-workspace call leaves
+   * no trace in the conversation's own ledger.
+   */
+  #open(caller, args = {}) {
     this.#require(caller);
-    if (typeof caller.cwd !== 'string' || caller.cwd.trim() === '') {
+    const override = args.workspaceRoot === undefined || args.workspaceRoot === null
+      ? null
+      : requireAbsoluteDirectory(args.workspaceRoot);
+    const root = override ?? this.workspaceOf(caller) ?? caller.cwd;
+    if (typeof root !== 'string' || root.trim() === '') {
       throw new StateError('WORKSPACE_REQUIRED', 'the calling session has no workspace directory');
     }
-    const { store, workspace } = this.#router.open(caller.cwd);
-    const projectId = this.projectOf(caller) ?? workspace.name;
+    const { store, workspace } = this.#router.open(root);
+    const projectId = args.projectId ?? this.projectOf(caller) ?? workspace.name;
     return { store, workspace, projectId };
   }
 
@@ -327,7 +393,7 @@ export class SharedStateService {
    * @returns the core surface plus workspace identity.
    */
   surface(caller, args = {}) {
-    const { store, workspace, projectId } = this.#open(caller);
+    const { store, workspace, projectId } = this.#open(caller, args);
     const surface = store.getSurface({ ...args, projectId: args.projectId ?? projectId });
     const mirror = this.#refreshMirror(store, workspace, args.projectId ?? projectId);
     return { workspace: workspaceId(workspace), surface, ...mirror === undefined ? {} : { mirror } };
@@ -335,7 +401,7 @@ export class SharedStateService {
 
   /** Create a project task. The core rejects an existing taskId with TASK_EXISTS. */
   createTask(caller, args) {
-    const { store, workspace, projectId } = this.#open(caller);
+    const { store, workspace, projectId } = this.#open(caller, args);
     const result = store.createTask({
       ...args, projectId: args.projectId ?? projectId, actorId: this.actorOf(caller),
     });
@@ -345,7 +411,7 @@ export class SharedStateService {
 
   /** Claim a task for this conversation's actor. */
   claimTask(caller, args) {
-    const { store, workspace, projectId } = this.#open(caller);
+    const { store, workspace, projectId } = this.#open(caller, args);
     const result = store.claimTask({
       ...args, projectId: args.projectId ?? projectId, agentId: this.actorOf(caller),
     });
@@ -355,7 +421,7 @@ export class SharedStateService {
 
   /** Release a claimed task, optionally forcing a stale owner's claim. */
   releaseTask(caller, args) {
-    const { store, workspace, projectId } = this.#open(caller);
+    const { store, workspace, projectId } = this.#open(caller, args);
     const result = store.releaseTask({
       ...args, projectId: args.projectId ?? projectId, actorId: this.actorOf(caller),
     });
@@ -365,7 +431,7 @@ export class SharedStateService {
 
   /** Record an observed file version. */
   observeArtifact(caller, args) {
-    const { store, workspace, projectId } = this.#open(caller);
+    const { store, workspace, projectId } = this.#open(caller, args);
     const result = store.observeArtifact({
       ...args, projectId: args.projectId ?? projectId, actorId: this.actorOf(caller),
     });
@@ -380,7 +446,7 @@ export class SharedStateService {
    * @returns the stored operation; `result` is replaced by a locator when spilled.
    */
   async recordOperation(caller, args, spill = null) {
-    const { store, workspace, projectId } = this.#open(caller);
+    const { store, workspace, projectId } = this.#open(caller, args);
     const result = await this.#spillResult(args.result ?? null, spill);
     const stored = store.recordOperation({
       ...args, result, projectId: args.projectId ?? projectId, actorId: this.actorOf(caller),
@@ -418,7 +484,7 @@ export class SharedStateService {
    *   BEFORE the transaction opens, since spilling is not transactional.
    */
   async applyBatch(caller, args, spill = null) {
-    const { store, workspace, projectId } = this.#open(caller);
+    const { store, workspace, projectId } = this.#open(caller, args);
     const actorId = this.actorOf(caller);
     const target = args.projectId ?? projectId;
     // Validate before mapping: this adapter touches `ops` before the core does,
@@ -465,7 +531,7 @@ export class SharedStateService {
 
   /** Record a project decision. */
   recordDecision(caller, args) {
-    const { store, workspace, projectId } = this.#open(caller);
+    const { store, workspace, projectId } = this.#open(caller, args);
     const result = store.recordDecision({
       ...args, projectId: args.projectId ?? projectId, actorId: this.actorOf(caller),
     });
@@ -475,7 +541,7 @@ export class SharedStateService {
 
   /** Complete a task once evidence covers every acceptance criterion. */
   completeTask(caller, args) {
-    const { store, workspace, projectId } = this.#open(caller);
+    const { store, workspace, projectId } = this.#open(caller, args);
     const result = store.completeTask({
       ...args, projectId: args.projectId ?? projectId, actorId: this.actorOf(caller),
     });
@@ -483,19 +549,40 @@ export class SharedStateService {
     return { workspace: workspaceId(workspace), ...result };
   }
 
-  /** Cheap identity/health probe, including the mirror path and record counts. */
-  status(caller) {
+  /**
+   * Cheap identity/health probe, including the mirror path and record counts.
+   *
+   * When the conversation is OFF the store is never opened — but the probe still
+   * reports where `/shared on` WOULD land. A bare `null` there reads as "the
+   * configuration was lost", which is exactly what it is not: the switch lives in
+   * memory and resets on every restart, while `dataRoot`/`projectId` are config.
+   */
+  status(caller, args = {}) {
+    const declaredWorkspace = this.workspaceOf(caller);
+    const sessionWorkspace = caller?.cwd ?? null;
     if (!this.isEnabled(caller)) {
-      return { enabled: false, workspace: null, projectId: null, declaredProject: null, revision: 0, counts: null, mirror: null };
+      return {
+        enabled: false,
+        enableWith: '/shared on',
+        workspace: null, workspaceOpened: false, projectId: null,
+        declaredProject: this.projectOf(caller),
+        configuredProject: this.#config.projectId,
+        declaredWorkspace, sessionWorkspace,
+        target: this.#preview(caller, args),
+        revision: 0, counts: null, mirror: null,
+      };
     }
-    const { store, workspace, projectId } = this.#open(caller);
+    const { store, workspace, projectId } = this.#open(caller, args);
     const surface = store.getSurface({ projectId, limit: 1, recentEventLimit: 1 });
     const mirror = this.#refreshMirror(store, workspace, projectId);
     return {
       enabled: true,
       workspace: { ...workspaceId(workspace), databasePath: workspace.databasePath },
+      workspaceOpened: true,
       projectId,
       declaredProject: this.projectOf(caller),
+      configuredProject: this.#config.projectId,
+      declaredWorkspace, sessionWorkspace,
       revision: surface.revision,
       counts: {
         tasks: surface.tasks.length, artifacts: surface.artifacts.length,
@@ -503,6 +590,27 @@ export class SharedStateService {
       },
       mirror: mirror ?? null,
     };
+  }
+
+  /**
+   * Describe where a call WOULD land without opening (or creating) a database.
+   *
+   * @returns `{workspace, projectId, databasePath}` or null when the path cannot
+   *   be resolved (missing directory, relative override).
+   */
+  #preview(caller, args = {}) {
+    try {
+      const root = args.workspaceRoot ?? this.workspaceOf(caller) ?? caller?.cwd ?? null;
+      if (typeof root !== 'string' || root.trim() === '') return null;
+      const workspace = describeWorkspace(root, this.#router.dataRoot);
+      return {
+        workspace: workspaceId(workspace),
+        projectId: args.projectId ?? this.projectOf(caller) ?? workspace.name,
+        databasePath: workspace.databasePath,
+      };
+    } catch {
+      return null;
+    }
   }
 }
 
