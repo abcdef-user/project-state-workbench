@@ -6,7 +6,7 @@
 
 Windows 上已使用 DeepSeek Harness Desktop 的用户，可以完全退出 DSH，再双击 [Windows x64 安装包](https://github.com/abcdef-user/project-state-workbench/releases/latest/download/Project-State-Workbench-DSH-Setup-windows-x64.exe)。安装器调用 DSH 自带的插件安装命令。重新打开 DSH，在需要共享的会话输入 `/shared on`。已有通过 `cordis.patch.yml` 挂载的 `dsh-shared-state` 时，安装器会保留该配置。
 
-Web 或 WSL 可以使用同一份 [dsh-shared-state-0.3.1.tgz](https://github.com/abcdef-user/project-state-workbench/releases/latest/download/dsh-shared-state.tgz)。在 DSH 的插件管理器中添加该文件的绝对路径，然后启用。也可以用 CLI 安装。
+Web 或 WSL 可以使用同一份 [dsh-shared-state.tgz](https://github.com/abcdef-user/project-state-workbench/releases/latest/download/dsh-shared-state.tgz)。在 DSH 的插件管理器中添加该文件的绝对路径，然后启用。也可以用 CLI 安装。
 
 ```sh
 dsh plugin --profile web add /absolute/path/dsh-shared-state.tgz

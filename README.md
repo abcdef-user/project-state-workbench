@@ -1,18 +1,25 @@
 # Project State Workbench
 
-Project State Workbench 是一个本地项目状态工作台。它把任务、验收条件、决策、文件观察结果和操作记录保存成可核对的结构化状态，让使用者在网页里查看和修改，也让 AI 通过工具登记自己的工作。这让不同对话共享项目状态与行为动机，从而形成跨对话、去中心化的组织结构。
+[English](README.en.md)
 
-当前开源整合版本为 `0.1.4`，包含源内核 `0.5.1` 与 Windows 工作台 `1.3.3`。功能和接口仍会继续更新。
+共享状态工作台把任务、验收条件、决策和工作记录保存在本地，供不同对话围绕同一个项目接续协作。你可以在网页工作台查看和修改项目状态，AI 可以在启用了共享状态的对话中读取和登记进展。
 
 ## 下载与安装
 
-- **Codex + 网页工作台** · [下载 Windows x64 安装包](https://github.com/abcdef-user/project-state-workbench/releases/latest/download/Project-State-Workbench-Setup-windows-x64.exe)。先安装 Codex，再双击安装包。重启 Codex 后，在新对话选择「共享状态」。开始菜单里的「共享状态工作台」可以打开网页。安装包内置 Node.js 和运行依赖。
-- **DeepSeek Harness Desktop** · [下载 Windows x64 安装包](https://github.com/abcdef-user/project-state-workbench/releases/latest/download/Project-State-Workbench-DSH-Setup-windows-x64.exe)。完全退出 DSH 后双击安装包，重开 DSH 后在会话输入 `/shared on`。
-- **DeepSeek Harness Web / WSL** · [下载插件包（.tgz）](https://github.com/abcdef-user/project-state-workbench/releases/latest/download/dsh-shared-state.tgz)，在 DSH 插件管理器中添加文件。
+- **Codex · Windows x64**。先安装 Codex，再双击安装包。重启 Codex，在新对话选择「共享状态」。从 Windows 开始菜单打开「共享状态工作台」。 [下载 Codex 安装包](https://github.com/abcdef-user/project-state-workbench/releases/latest/download/Project-State-Workbench-Setup-windows-x64.exe)
+- **DeepSeek Harness Desktop · Windows x64**。完全退出 DSH 后双击安装包。重新打开 DSH，在对话中输入 `/shared on`。 [下载 DSH 桌面安装包](https://github.com/abcdef-user/project-state-workbench/releases/latest/download/Project-State-Workbench-DSH-Setup-windows-x64.exe)
+- **DeepSeek Harness Web / WSL**。在 DSH 插件管理器中添加下载的 `.tgz` 文件并启用插件。重启对应的 DSH profile，在对话中输入 `/shared on`。 [下载 DSH 插件包](https://github.com/abcdef-user/project-state-workbench/releases/latest/download/dsh-shared-state.tgz)
 
-[安装说明](installer/README.md) · [发布记录与 SHA-256](https://github.com/abcdef-user/project-state-workbench/releases/latest)
+Codex 安装包内置 Node.js、MCP 服务和网页工作台。两个 Windows 安装包均未做代码签名。
 
-DSH 适配器 `0.4.1` 支持用 `/shared workspace <绝对路径>` 切换当前会话的工作区。MCP 客户端若支持提示词，可使用 `shared_on`、`shared_off` 和 `shared_status`。
+[详细安装说明](installer/README.md) · [发布说明与 SHA-256](https://github.com/abcdef-user/project-state-workbench/releases/latest)
+
+## 开始协作
+
+1. 在项目目录打开一个对话，启用「共享状态」，请 AI「把当前任务、已完成的工作和下一步记到共享状态」。
+2. 在同一工作区打开另一个对话，启用「共享状态」，请 AI「读取这个项目的共享状态，按记录接着做」。
+
+也可以在本地网页工作台打开同一工作区，查看或修改这些记录。DSH 可以用 `/shared workspace <绝对路径>` 指定当前对话使用的工作区。
 
 ## 它的意义
 
@@ -46,6 +53,8 @@ npm run serve
 
 ## 让 AI 与使用者读同一份状态
 
+支持提示词的 MCP 客户端可以使用 `shared_on`、`shared_off` 和 `shared_status`。
+
 MCP 入口是：
 
 ```text
@@ -72,6 +81,7 @@ node server/src/mcp-server.js
 工作台可以编辑任务和验收条件，记录讨论与决策，登记协作原则、调整设置并查看事件历史。页面在可见时每 15 秒轮询一次，不使用服务器推送。
 
 工作台还会在项目目录生成可读的状态镜像。镜像包含用户登记的任务、决策、路径和历史内容。
+
 ## 数据放在哪里
 
 每个工作区使用独立的 SQLite 存储，保存任务与验收条件、认领关系、决策、文件哈希观察、操作结果和事件历史。同一个共享根目录可以包含多个工作区，但各工作区不是同一张全局数据库。

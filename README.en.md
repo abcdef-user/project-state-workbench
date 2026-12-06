@@ -1,20 +1,25 @@
 # Project State Workbench
 
-Project State Workbench keeps project state in a form that can survive between conversations. Tasks, acceptance criteria, decisions, artifact observations, and operation results live in a local SQLite-backed workspace. People inspect and edit that state in a browser workbench; AI clients register and read it through MCP tools.
+[简体中文](README.md)
 
-It does not scan a folder and infer the whole project. Opening a directory only exposes whatever structured state has already been recorded for that workspace.
-
-This repository integrates version `0.1.4`, with kernel `0.5.1` and Windows workbench `1.3.3`. Interfaces may evolve.
+Project State Workbench stores tasks, acceptance criteria, decisions, and work records locally so multiple conversations can pick up work on the same project. You can view and edit project state in the browser workbench. AI clients can read it and record progress in conversations with shared state enabled.
 
 ## Download and install
 
-- **Codex and the browser workbench** · [Download the Windows x64 installer](https://github.com/abcdef-user/project-state-workbench/releases/latest/download/Project-State-Workbench-Setup-windows-x64.exe). Double-click it on a PC with Codex installed. Restart Codex and select **共享状态** in a new conversation. Open **共享状态工作台** from the Start menu to launch the workbench. Node.js and runtime dependencies are bundled.
-- **DeepSeek Harness Desktop** · [Download the Windows x64 installer](https://github.com/abcdef-user/project-state-workbench/releases/latest/download/Project-State-Workbench-DSH-Setup-windows-x64.exe). Exit DSH before running setup. Reopen it and enter `/shared on` in a conversation.
-- **DeepSeek Harness Web / WSL** · [Download the plugin package (.tgz)](https://github.com/abcdef-user/project-state-workbench/releases/latest/download/dsh-shared-state.tgz) and add it in the DSH plugin manager.
+- **Codex · Windows x64**. Install Codex, then double-click the installer. Restart Codex and select **共享状态** in a new conversation. Open **共享状态工作台** from the Windows Start menu. [Download the Codex installer](https://github.com/abcdef-user/project-state-workbench/releases/latest/download/Project-State-Workbench-Setup-windows-x64.exe)
+- **DeepSeek Harness Desktop · Windows x64**. Quit DSH completely and double-click the installer. Reopen DSH and enter `/shared on` in a conversation. [Download the DSH Desktop installer](https://github.com/abcdef-user/project-state-workbench/releases/latest/download/Project-State-Workbench-DSH-Setup-windows-x64.exe)
+- **DeepSeek Harness Web / WSL**. Add the downloaded `.tgz` file in the DSH plugin manager and enable the plugin. Restart the DSH profile and enter `/shared on` in a conversation. [Download the DSH plugin package](https://github.com/abcdef-user/project-state-workbench/releases/latest/download/dsh-shared-state.tgz)
+
+The Codex installer includes Node.js, the MCP server, and the browser workbench. Both Windows installers are unsigned.
 
 [Installation guide](installer/README.md) · [Release notes and SHA-256](https://github.com/abcdef-user/project-state-workbench/releases/latest)
 
-DSH adapter `0.4.1` supports `/shared workspace <absolute path>` to set the workspace for a conversation. MCP clients that expose prompts can run `shared_on`, `shared_off`, and `shared_status`.
+## Start collaborating
+
+1. Open a conversation in your project directory, enable shared state, and ask the AI to record the current task, completed work, and the next step.
+2. Open another conversation in the same workspace, enable shared state, and ask the AI to read the project's records and continue the work.
+
+You can also open the same workspace in the local browser workbench to review or edit its records. In DSH, use `/shared workspace <absolute path>` to specify the workspace for a conversation.
 
 ## Run from source
 
@@ -30,6 +35,8 @@ On Windows, `npm start` launches the local backend and opens the system browser 
 On other systems, run `npm run serve` in the foreground and open the URL printed by the process. The folder picker, desktop entry, and WSL integration remain Windows-specific; full cross-platform support is not claimed.
 
 ## Shared State for People and AI
+
+MCP clients that expose prompts can run `shared_on`, `shared_off`, and `shared_status`.
 
 The MCP entry point is:
 
@@ -47,7 +54,7 @@ Available tools cover sessions, surface reads, batched updates, task claims and 
 
 The workbench edits tasks, acceptance criteria, discussions and decisions, principles, and settings, and shows event history. It polls every 15 seconds while visible; it is not a push-based real-time system. It also exports a readable state mirror into the project directory. That mirror contains recorded content and remains private project data.
 
-Each workspace has its own SQLite store for tasks, claims, decisions, file-hash observations, operation results, and event history. WSL processes use native Linux paths and their own database files; a combined view does not mean a shared database.
+Each workspace has its own SQLite store for tasks, claims, decisions, file-hash observations, operation results, and event history. Opening a directory shows the state already recorded for that workspace. WSL processes use native Linux paths and their own database files; a combined view does not mean a shared database.
 
 Optional read-only viewing can forward only the viewer port `8770` through Tailscale Serve. Never expose the editor port `8769`, and do not enable public Funnel by default. The viewer checks the user identity inserted by Serve, permits a GET whitelist, and blocks writes. The trust boundary is loopback plus correct Serve configuration, not cryptographic proof that every header came from Serve. Same-user local processes are not treated as an isolated adversary. TLS depends on the Serve setup.
 
