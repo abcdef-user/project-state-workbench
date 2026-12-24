@@ -2,7 +2,13 @@
 
 [简体中文](README.md)
 
-Project State Workbench stores tasks, acceptance criteria, decisions, and work records locally so multiple conversations can pick up work on the same project. You can view and edit project state in the browser workbench. AI clients can read it and record progress in conversations with shared state enabled.
+**The conversation is the basic unit of collaboration between people and AI. The project is where the work of many conversations accumulates and continues.**
+
+Many conversations may each hold a part of the project, yet no single conversation may contain the whole.
+
+Project State Workbench stores tasks, findings, decisions, and references to project files locally. People can organize the project in a browser. In conversations with shared state enabled, AI can consult earlier work and record new contributions.
+
+[Read the design philosophy](docs/design-philosophy.en.md)
 
 **Source version 0.2.0** adds conversation handoffs, a searchable contribution library and a recycle bin. Capture findings and references before defining tasks. Installer downloads follow their own release versions.
 
