@@ -1,3 +1,4 @@
+import { duplicates } from './engine/board.js';
 import { spawn } from 'node:child_process';
 import { join, posix } from 'node:path';
 import { existsSync, readFileSync } from 'node:fs';
@@ -15,7 +16,7 @@ export class WslSource {
     this.cached=parse(existsSync(this.cachePath)?readFileSync(this.cachePath,'utf8'):'',null);
   }
   prefix(key){return `wsl:${this.config.id}:${key}`;}
-  state(value){return value?.project?{...value,projectKey:this.prefix(value.projectKey),project:{...value.project,key:this.prefix(value.project.key),...origin(this.config)}}:value;}
+  state(value){if(value?.unchanged)return {...value,projectKey:this.prefix(value.projectKey)};return value?.project?{...value,projectKey:this.prefix(value.projectKey),project:{...value.project,key:this.prefix(value.project.key),...origin(this.config)}}:value;}
   reply(value){return {...value,...(value.projectKey?{projectKey:this.prefix(value.projectKey)}:{}),...(value.state?{state:this.state(value.state)}:{})};}
   async start(){
     if(this.ready)return this.ready;
@@ -77,11 +78,28 @@ export class UnifiedProjects {
   async catalog(){
     const native=this.manager.catalog(),remote=await Promise.all(this.sources.map(s=>s.catalog()));
     const projects=[...native.projects.map(p=>({...p,...origin(local)})),...remote.flatMap(r=>r.projects)];
+    const matches=duplicates(projects);
+    for(const p of projects) p.similar=matches.get(p.key)||[];
     const env=native.environment;
     const sources=[{...local,available:true,projectCount:native.projects.length,workspaceCount:env.workspaceCount,storageRoot:this.manager.storageRoots[0],dataDirectory:this.manager.dataDirectory},...remote.map(r=>r.source)];
     return {...native,projects,environment:{...env,sources,workspaceCount:sources.reduce((n,s)=>n+(s.workspaceCount||0),0),emptyWorkspaces:[...env.emptyWorkspaces.map(e=>({...e,...origin(local)})),...remote.flatMap(r=>(r.environment.emptyWorkspaces||[]).map(e=>({...e,sourceId:r.source.id,sourceLabel:r.source.label,sourceKind:'wsl'})))],warnings:[...env.warnings,...remote.flatMap(r=>r.source.available?(r.environment.warnings||[]).map(w=>r.source.label+'：'+w):[r.source.label+'：'+r.source.error])]}};
   }
-  async state(key){const r=this.route(key);return r?r.source.state(await r.source.request('state',{key:r.key})):this.localState(this.manager.state(key));}
+  async details(key,options){const r=this.route(key);return r?r.source.request('details',{key:r.key,options}):this.manager.details(key,options);}
+  async state(key,revision){const r=this.route(key);return r?r.source.state(await r.source.request('state',{key:r.key,revision})):this.localState(this.manager.state(key,revision));}
+  async manage(body) {
+    const target=this.route(body.projectKey), source=this.route(body.sourceKey);
+    if (['rebind-preview','rebind'].includes(body.action)) {
+      const dest=this.folderRoute({...body,sourceId:target?.source.config.id || 'windows'});
+      if (dest?.source!==target?.source) throw problem('PROJECT_SCOPE','新路径必须在相同的来源中。');
+      if (dest) body=dest.body;
+    }
+    if (source?.source!==target?.source && ['merge-preview','merge'].includes(body.action)) throw problem('PROJECT_SCOPE','不能跨来源合并。');
+    if (!target) {
+      const result=this.manager.manage(body);
+      return result.state?{...result,state:this.localState(result.state)}:result;
+    }
+    return target.source.reply(await target.source.request('manage',{...body,projectKey:target.key,sourceKey:source?.key}));
+  }
   localState(s){return s.project?{...s,project:{...s.project,...origin(local)}}:s;}
   async change(body){const r=this.route(body.projectKey);if(!r){const result=this.manager.change(body);return {...result,state:this.localState(result.state)};}return r.source.reply(await r.source.request('change',{...body,projectKey:r.key}));}
   remember(key){this.manager.registry.lastProjectKey=key;this.manager.persist();}

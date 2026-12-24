@@ -5,11 +5,12 @@ import { homedir } from 'node:os';
 import { createHash, randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { ProjectStateStore } from './engine/store.js';
-import { describeWorkspace } from './engine/workspace-store.js';
+import { describeWorkspace, rebindWorkspace } from './engine/workspace-store.js';
 import { createProjectContext, defaultSettings } from './project-store.mjs';
 
 export const APP_ID = 'project-workbench';
-export const VERSION = '1.3.3';
+import { readBoard, projectList, duplicates } from './engine/board.js';
+export const VERSION = '1.4.0';
 export const SETTINGS_ID = 'D-PROJECT-SETTINGS';
 export const parse = (s, fallback = null) => { try { return JSON.parse(s); } catch { return fallback; } };
 export const problem = (code, message) => Object.assign(new Error(message), { code });
@@ -42,10 +43,7 @@ function readProjects(databasePath) {
   if (!existsSync(databasePath)) return [];
   const db = new DatabaseSync(databasePath, { readOnly: true });
   try {
-    return db.prepare('SELECT project_id,revision,updated_at FROM projects ORDER BY updated_at DESC').all().map(p => {
-      const settings = parse(db.prepare('SELECT decision FROM decisions WHERE project_id=? AND decision_id=?').get(p.project_id, SETTINGS_ID)?.decision, {});
-      return { projectId:p.project_id, name:settings?.name || p.project_id, revision:p.revision, updatedAt:p.updated_at };
-    });
+    return projectList(db);
   } finally { db.close(); }
 }
 
@@ -64,7 +62,7 @@ export class ProjectManager {
     for (const e of bootstrap.entries || []) {
       if (!existsSync(e.workspaceRoot) || !existsSync(e.databasePath)) continue;
       const root=canonicalFolder(e.workspaceRoot), key=keyFor(root,resolve(e.databasePath),e.projectId);
-      if(!this.registry.projects.some(p=>p.key===key)) this.registry.projects.push({...e,workspaceRoot:root,databasePath:resolve(e.databasePath),key});
+      if(!this.registry.projects.some(p=>p.projectId===e.projectId && samePath(p.databasePath,e.databasePath))) this.registry.projects.push({...e,workspaceRoot:root,databasePath:resolve(e.databasePath),key});
     }
     this.discover();
     this.persist();
@@ -92,7 +90,14 @@ export class ProjectManager {
           if(!projects.length) emptyWorkspaces.push({name:metadata.name||basename(workspaceRoot),workspaceRoot});
           for(const project of projects){
             const key=keyFor(workspaceRoot,resolve(databasePath),project.projectId);
-            if(this.registry.projects.some(p=>p.key===key)) continue;
+            const prior=this.registry.projects.find(p=>p.projectId===project.projectId && samePath(p.databasePath,databasePath));
+            if (prior && prior.key!==key) {
+              this.contexts.get(prior.key)?.store.close(); this.contexts.delete(prior.key);
+              if(this.registry.lastProjectKey===prior.key) this.registry.lastProjectKey=key;
+              delete prior.outputRoot;delete prior.snapshotPath;
+              Object.assign(prior,{workspaceRoot,key}); changed=true;
+            }
+            if (prior) continue;
             this.registry.projects.push({key,workspaceRoot,databasePath:resolve(databasePath),projectId:project.projectId,name:project.name,discovered:true});
             changed=true;
           }
@@ -106,7 +111,12 @@ export class ProjectManager {
     if(typeof key !== 'string' || !key) throw problem('PROJECT_REQUIRED','请先选择一个项目。');
     const entry=this.registry.projects.find(p=>p.key===key);
     if(!entry) throw problem('PROJECT_NOT_FOUND','此项目尚未连接，请从项目首页打开。');
-    if(!existsSync(entry.workspaceRoot)||!existsSync(entry.databasePath)) throw problem('PROJECT_MISSING','项目文件夹或共享记录已移动，请重新选择项目文件夹。');
+    if(!existsSync(entry.databasePath)) throw problem('PROJECT_MISSING','项目文件夹或共享记录已移动，请重新选择项目文件夹。');
+    const metadata=join(dirname(entry.databasePath),'workspace.json');
+    if (existsSync(metadata)) {
+      const current=parse(readFileSync(metadata,'utf8'));
+      if (!current?.rootPath || !samePath(current.rootPath,entry.workspaceRoot)) throw problem('WORKSPACE_MOVED','路径已变更，请刷新首页。');
+    }
     if(!this.contexts.has(key)) this.contexts.set(key,createProjectContext(new ProjectStateStore(entry.databasePath),entry));
     return this.contexts.get(key);
   }
@@ -114,17 +124,27 @@ export class ProjectManager {
     this.discover();
     const projects=this.registry.projects.map(e=>{
       let info={key:e.key,name:e.name||e.initialSettings?.name||e.projectId,description:e.description||e.initialSettings?.description||'',workspaceRoot:e.workspaceRoot,projectId:e.projectId,taskCount:0,completedCount:0,missing:!existsSync(e.workspaceRoot)||!existsSync(e.databasePath)};
-      if(!info.missing){
+      if(existsSync(e.databasePath)){
         let db;
         try{
           db=new DatabaseSync(e.databasePath,{readOnly:true});
-          const settings=parse(db.prepare('SELECT decision FROM decisions WHERE project_id=? AND decision_id=?').get(e.projectId,SETTINGS_ID)?.decision,null)||defaultSettings(e);
-          const tasks=db.prepare('SELECT task_id,status FROM tasks WHERE project_id=?').all(e.projectId).filter(t=>!(settings.administrativeTaskIds||[]).includes(t.task_id));
-          info={...info,name:settings.name,description:settings.description,taskCount:tasks.length,completedCount:tasks.filter(t=>t.status==='completed').length};
+          db.exec('BEGIN DEFERRED');
+          const project=db.prepare('SELECT revision,updated_at FROM projects WHERE project_id=?').get(e.projectId);
+          if(!project) return null;
+          const {settings,overview}=readBoard(db,e.projectId,defaultSettings(e),true);
+          const {progress}=overview;
+          info={...info,hasDatabase:true,canRebind:this.storageRoots.some(root=>samePath(root,dirname(dirname(e.databasePath))))
+            && existsSync(join(dirname(e.databasePath),'workspace.json')),name:settings.name,description:settings.description || overview.goal || overview.recentWork || overview.description,aliases:settings.aliases,
+            visibility:overview.visibility,previous:overview.previous,revision:project.revision,updatedAt:project.updated_at,
+            taskCount:progress.count,completedCount:progress.done,percent:progress.percent,progressMode:progress.mode,
+            blocked:progress.blocked,review:progress.review};
+          db.exec('COMMIT');
         }catch{info.missing=true;}finally{db?.close();}
       }
       return info;
-    });
+    }).filter(Boolean);
+    const similar=duplicates(projects);
+    for(const project of projects) project.similar=similar.get(project.key)||[];
     return {projects,lastProjectKey:this.registry.lastProjectKey,environment:this.environment};
   }
   inspect(value) {
@@ -148,8 +168,9 @@ export class ProjectManager {
   open(body) {
     const found=this.inspect(body.workspaceRoot);
     if(!found.projects.length) return {ok:true,needsCreation:true,workspaceRoot:found.workspaceRoot,suggestedName:basename(found.workspaceRoot)};
-    if(!body.projectId&&found.projects.length>1) return {ok:true,needsProjectChoice:true,workspaceRoot:found.workspaceRoot,projects:found.projects};
-    const selected=body.projectId ? found.projects.find(p=>p.projectId===body.projectId) : found.projects[0];
+    const active=found.projects.filter(p=>p.visibility==='active');
+    if(!body.projectId&&active.length!==1) return {ok:true,needsProjectChoice:true,workspaceRoot:found.workspaceRoot,projects:found.projects};
+    const selected=body.projectId ? found.projects.find(p=>p.projectId===body.projectId) : active[0];
     if(!selected) throw problem('PROJECT_NOT_FOUND','此文件夹内没有选择的项目。');
     return this.register({workspaceRoot:found.workspaceRoot,databasePath:found.databasePath,projectId:selected.projectId,name:selected.name});
   }
@@ -166,16 +187,66 @@ export class ProjectManager {
     const metadata=join(workspace.stateDirectory,'workspace.json');
     if(!existsSync(metadata)) writeFileSync(metadata,JSON.stringify({workspaceId:workspace.workspaceId,name:workspace.name,rootPath:workspace.rootPath,createdAt:new Date().toISOString()},null,2),'utf8');
     const entry={workspaceRoot,databasePath,projectId,name};
-    const settings={...defaultSettings(entry),name,goal};
+    const settings={...defaultSettings(entry),name,goal,description:body.description||''};
     const store=new ProjectStateStore(databasePath);
-    try { store.recordDecision({projectId,actorId:'user',decisionId:SETTINGS_ID,subject:'项目设置',decision:JSON.stringify(settings),status:'accepted',evidence:['用户在通用项目工作台主动新建项目。'],expectedRevision:0}); }
+    try { store.configureProject({projectId,actorId:'user',settings,expectedRevision:0}); }
     finally{store.close();}
     return this.register(entry);
   }
   switch(key) { const context=this.context(key);this.registry.lastProjectKey=key;this.persist();return {ok:true,projectKey:key,state:context.sync()}; }
-  state(key) {
+  rebind(body) {
+    const entry=this.registry.projects.find(p=>p.key===body.projectKey);
+    if (!entry || !existsSync(entry.databasePath) || !this.storageRoots.some(root=>samePath(root,dirname(dirname(entry.databasePath)))))
+      throw problem('PROJECT_MISSING','请先核对共享记录的位置');
+    const directory=dirname(entry.databasePath),root=canonicalFolder(body.workspaceRoot);
+    if (!samePath(directory,realpathSync.native(directory))) throw problem('WORKSPACE_CONFLICT','请使用原工作区记录目录。');
+    const preview=body.action==='rebind-preview';
+    if (!preview && (body.confirmation!==entry.projectId || !body.previousRoot || !samePath(body.previousRoot,entry.workspaceRoot)))
+      throw problem('CONFIRMATION_REQUIRED','请预览受影响的项目并核对项目编号。');
+    if (this.registry.projects.some(p=>samePath(p.workspaceRoot,root) && !samePath(p.databasePath,entry.databasePath)))
+      throw problem('WORKSPACE_CONFLICT','目标路径已关联其他记录库。');
+    for (const storageRoot of this.storageRoots) {
+      const target=describeWorkspace(root,storageRoot,{rebindFrom:directory});
+      if(!samePath(target.databasePath,entry.databasePath) && existsSync(target.databasePath))
+        throw problem('WORKSPACE_CONFLICT','目标路径已有其他项目。');
+    }
+    const context=this.context(body.projectKey);
+    const db=context.store.db;
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const projects=projectList(db).map(p=>({projectId:p.projectId,revision:p.revision,name:p.name}));
+      if (!preview && JSON.stringify(body.projects)!==JSON.stringify(projects))
+        throw problem('REVISION_CONFLICT','工作区已变更，请重新预览。');
+      const result=rebindWorkspace({stateDirectory:directory,oldRoot:entry.workspaceRoot,newRoot:root,preview});
+      db.exec('COMMIT');
+      if (!preview) this.discover();
+      return {ok:true,result:{...result,projects}};
+    } catch (error) { if (db.isTransaction) db.exec('ROLLBACK');throw error; }
+  }
+  manage(body) {
+    if (['rebind-preview','rebind'].includes(body.action)) return this.rebind(body);
+    const context=this.context(body.projectKey);
+    if (body.action!=='manage-project') {
+      const source=this.registry.projects.find(e=>e.key===body.sourceKey);
+      if (!source || !samePath(source.databasePath,context.entry.databasePath) || !samePath(source.workspaceRoot,context.entry.workspaceRoot))
+        throw problem('PROJECT_SCOPE','仅能合并同一工作区内的项目。');
+      body={...body,sourceId:source.projectId};
+    }
+    const result=context.manageProject(body);
+    if (result.result.purged) {
+      context.store.close();
+      this.contexts.delete(body.projectKey);
+      this.registry.projects=this.registry.projects.filter(e=>e.key!==body.projectKey);
+      if (this.registry.lastProjectKey===body.projectKey) this.registry.lastProjectKey=null;
+      this.persist();
+    }
+    return result;
+  }
+  details(key,options) { return this.context(key).details(options); }
+  state(key,revision) {
     if(!key) return {needProject:true,project:null,projectKey:null,tasks:[],decisions:[],events:[],operations:[],artifacts:[],phases:[],settings:{phases:[]},internalDecisionIds:[],revision:0,rules:'',canEdit:false,readAt:new Date().toISOString()};
-    return this.context(key).sync();
+    const context=this.context(key);
+    return context.unchanged(revision)?{projectKey:key,revision,unchanged:true}:context.sync();
   }
   change(body) { return {ok:true,...this.context(body.projectKey).mutate(body)}; }
   close() { for(const c of this.contexts.values())c.store.close();this.contexts.clear(); }

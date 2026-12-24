@@ -32,7 +32,8 @@ export { BATCH_MAX_OPS, BATCH_OPS };
 /** Operations that must carry an actor identity; this adapter supplies it. */
 const WRITE_OPS = new Set([
   'createTask', 'claimTask', 'releaseTask', 'observeArtifact',
-  'recordOperation', 'recordDecision', 'completeTask',
+  'recordOperation', 'recordDecision', 'completeTask', 'recordContribution',
+  'configureProject', 'manageItems', 'updateTask', 'reopenTask',
 ]);
 
 /** Collapse whitespace and truncate, so one record never eats the digest. */
@@ -55,6 +56,13 @@ export function buildDigest({ projectId, workspaceName, surface, maxChars = DIGE
   if (!surface || surface.revision === 0) return '';
   const lines = [`## 共享状态（跨对话）`, ``,
     `项目 \`${oneLine(projectId, 60)}\` · 工作区 ${oneLine(workspaceName ?? '', 60)} · revision ${surface.revision} · 更新 ${oneLine(surface.generatedAt, 30)}`, ``];
+  const h=surface.overview?.handoff;
+  if (surface.overview?.goal) lines.push('项目目标 '+oneLine(surface.overview.goal,120));
+  else if(surface.overview?.recentWork)lines.push('近期工作 '+oneLine(surface.overview.recentWork,120));
+  if(h?.blockers)lines.push('阻塞 '+oneLine(h.blockers,120));
+  if(h?.next)lines.push('接下来 '+oneLine(h.next,120));
+  for(const note of (surface.contributions??[]).slice(0,2))
+    lines.push('- '+oneLine(note.title,60)+' · '+oneLine(note.summary,90)+' '+oneLine(note.refs?.[0],90));
   const openTasks = (surface.tasks ?? []).filter((task) => task.status !== 'completed').slice(0, 5);
   if (openTasks.length > 0) {
     lines.push(`进行中任务 (${openTasks.length}${surface.pagination?.tasks?.hasMore ? '+' : ''})：`);
@@ -103,6 +111,18 @@ export function buildMirror({ projectId, workspace, surface, maxChars = DEFAULT_
     '本文件是只读镜像：任何对话都可以直接 `read` 它；写入必须用共享状态工具（`/shared on`）。',
     '',
   ];
+  if (surface.overview) {
+    const {goal,recentWork,handoff,progress}=surface.overview;
+    if (goal || recentWork) lines.push((goal?'项目目标 ':'近期工作 ')+oneLine(goal||recentWork,300),'');
+    if (progress?.count) lines.push('实施任务已完成 '+progress.done+' / '+progress.count+' 项。'+oneLine(progress.reason,100),'');
+    for (const [key,label] of Object.entries({current:'进展',results:'成果',blockers:'阻塞',next:'下一步'}))
+      if (handoff?.[key]) lines.push('- '+label+' '+oneLine(handoff[key],300));
+  }
+  if (surface.contributions?.length) {
+    lines.push('## 对话与资料','');
+    for(const note of surface.contributions)lines.push('- '+oneLine(note.title,100)+' · '+oneLine(note.summary,180)+' '+oneLine(note.refs?.[0],160));
+    lines.push('');
+  }
   const tasks = surface.tasks ?? [];
   if (tasks.length > 0) {
     lines.push(`## 任务（${tasks.length}${surface.pagination?.tasks?.hasMore ? '+' : ''}）`, '',
@@ -205,9 +225,10 @@ export function buildPolicySection() {
   return [
     '## 共享状态纪律（工作区级，跨对话）',
     '',
-    '本会话已开启共享状态。状态属于**工作区**，同一工作区的其他对话会读到它；不要把它当作本对话私有。',
+    '本会话已开启共享状态。以对话参与项目，同一工作区内选择相同项目的对话可以共同维护它。项目的目标和计划可以逐步形成。',
     '',
-    '- **一个往返做完一件事**：把「读 surface → 写 → 复核」放进同一次 `shared_state_apply`（ops 顺序执行、同一事务、一次 `expectedRevision` 校验）。每多一次工具调用就是多一次模型请求、多一次整段上下文重发——这是本插件唯一显著的成本。',
+    '- **一个往返做完一件事**。用 `shared_state_apply` 在一次事务中批量登记与复核，基于刚读到的 expectedRevision。操作数不超过 64。',
+    '- 用 inspectProject 的 library、conversations 查找既有资料。认识、资料、成果、待解问题可用 recordContribution 记录摘要和 refs，不必先建任务。明确的交付工作用 createTask，自动出现在工作台。用 configureProject 按需补充 settings.handoff。',
     '- 开始实现前先读状态：单独的 `shared_state_surface`，或把 `surface` 作为 `shared_state_apply` 的第一个 op；分页要继续时带上首页的 `revision` 作为 `expectedRevision`。',
     '- 有副作用的操作先用 `shared_state_record_operation` 记 `started`，完成后用同一 `operationId` 推进为 `succeeded`/`failed`；等价操作会被服务端去重，不要重复执行。',
     '- 改动文件后调用 `shared_state_observe_artifact` 记录路径与内容哈希；哈希变化会让旧操作标记为 `stale`。',
@@ -365,7 +386,7 @@ export class SharedStateService {
       throw new StateError('WORKSPACE_REQUIRED', 'the calling session has no workspace directory');
     }
     const { store, workspace } = this.#router.open(root);
-    const projectId = args.projectId ?? this.projectOf(caller) ?? workspace.name;
+    const projectId = store.resolveProject(args.projectId ?? this.projectOf(caller),workspace.name);
     return { store, workspace, projectId };
   }
 
@@ -376,7 +397,7 @@ export class SharedStateService {
 
   /** Refresh one project's mirror from a surface read; never throws. */
   #refreshMirror(store, workspace, projectId) {
-    if (this.#config.mirrorDir === null) return undefined;
+    if (workspace.recovered || this.#config.mirrorDir === null) return undefined;
     try {
       const surface = store.getSurface({ projectId, limit: 100, recentEventLimit: 1 });
       const text = buildMirror({
@@ -394,48 +415,48 @@ export class SharedStateService {
    */
   surface(caller, args = {}) {
     const { store, workspace, projectId } = this.#open(caller, args);
-    const surface = store.getSurface({ ...args, projectId: args.projectId ?? projectId });
-    const mirror = this.#refreshMirror(store, workspace, args.projectId ?? projectId);
+    const surface = store.getSurface({ ...args, projectId: projectId });
+    const mirror = this.#refreshMirror(store, workspace, projectId);
     return { workspace: workspaceId(workspace), surface, ...mirror === undefined ? {} : { mirror } };
   }
 
   /** Create a project task. The core rejects an existing taskId with TASK_EXISTS. */
   createTask(caller, args) {
     const { store, workspace, projectId } = this.#open(caller, args);
-    const result = store.createTask({
-      ...args, projectId: args.projectId ?? projectId, actorId: this.actorOf(caller),
-    });
-    this.#refreshMirror(store, workspace, args.projectId ?? projectId);
+    const result = store.withConversation({conversationId:this.actorOf(caller)},()=>store.createTask({
+      ...args, projectId: projectId, actorId: this.actorOf(caller),
+    }));
+    this.#refreshMirror(store, workspace, projectId);
     return { workspace: workspaceId(workspace), ...result };
   }
 
   /** Claim a task for this conversation's actor. */
   claimTask(caller, args) {
     const { store, workspace, projectId } = this.#open(caller, args);
-    const result = store.claimTask({
-      ...args, projectId: args.projectId ?? projectId, agentId: this.actorOf(caller),
-    });
-    this.#refreshMirror(store, workspace, args.projectId ?? projectId);
+    const result = store.withConversation({conversationId:this.actorOf(caller)},()=>store.claimTask({
+      ...args, projectId: projectId, agentId: this.actorOf(caller),
+    }));
+    this.#refreshMirror(store, workspace, projectId);
     return { workspace: workspaceId(workspace), ...result };
   }
 
   /** Release a claimed task, optionally forcing a stale owner's claim. */
   releaseTask(caller, args) {
     const { store, workspace, projectId } = this.#open(caller, args);
-    const result = store.releaseTask({
-      ...args, projectId: args.projectId ?? projectId, actorId: this.actorOf(caller),
-    });
-    this.#refreshMirror(store, workspace, args.projectId ?? projectId);
+    const result = store.withConversation({conversationId:this.actorOf(caller)},()=>store.releaseTask({
+      ...args, projectId: projectId, actorId: this.actorOf(caller),
+    }));
+    this.#refreshMirror(store, workspace, projectId);
     return { workspace: workspaceId(workspace), ...result };
   }
 
   /** Record an observed file version. */
   observeArtifact(caller, args) {
     const { store, workspace, projectId } = this.#open(caller, args);
-    const result = store.observeArtifact({
-      ...args, projectId: args.projectId ?? projectId, actorId: this.actorOf(caller),
-    });
-    this.#refreshMirror(store, workspace, args.projectId ?? projectId);
+    const result = store.withConversation({conversationId:this.actorOf(caller)},()=>store.observeArtifact({
+      ...args, projectId: projectId, actorId: this.actorOf(caller),
+    }));
+    this.#refreshMirror(store, workspace, projectId);
     return { workspace: workspaceId(workspace), ...result };
   }
 
@@ -448,10 +469,10 @@ export class SharedStateService {
   async recordOperation(caller, args, spill = null) {
     const { store, workspace, projectId } = this.#open(caller, args);
     const result = await this.#spillResult(args.result ?? null, spill);
-    const stored = store.recordOperation({
-      ...args, result, projectId: args.projectId ?? projectId, actorId: this.actorOf(caller),
-    });
-    this.#refreshMirror(store, workspace, args.projectId ?? projectId);
+    const stored = store.withConversation({conversationId:this.actorOf(caller)},()=>store.recordOperation({
+      ...args, result, projectId: projectId, actorId: this.actorOf(caller),
+    }));
+    this.#refreshMirror(store, workspace, projectId);
     return { workspace: workspaceId(workspace), ...stored };
   }
 
@@ -486,7 +507,7 @@ export class SharedStateService {
   async applyBatch(caller, args, spill = null) {
     const { store, workspace, projectId } = this.#open(caller, args);
     const actorId = this.actorOf(caller);
-    const target = args.projectId ?? projectId;
+    const target = projectId;
     // Validate before mapping: this adapter touches `ops` before the core does,
     // and a malformed entry must surface as INVALID_INPUT, not as a TypeError.
     if (!Array.isArray(args.ops)) {
@@ -508,12 +529,12 @@ export class SharedStateService {
       if (op === 'claimTask') scoped.agentId = actorId;
       ops.push({ op, ...scoped });
     }
-    const result = store.applyBatch({
+    const result = store.withConversation({conversationId:this.actorOf(caller)},()=>store.applyBatch({
       projectId: target,
       expectedRevision: args.expectedRevision ?? null,
       ops,
       continueOnError: Boolean(args.continueOnError),
-    });
+    }));
     const mirror = this.#refreshMirror(store, workspace, target);
     // Keep a batched read shaped exactly like the standalone `shared_state_surface`
     // — same `{workspace, surface}` wrapper and the same `mirror` path.
@@ -532,20 +553,20 @@ export class SharedStateService {
   /** Record a project decision. */
   recordDecision(caller, args) {
     const { store, workspace, projectId } = this.#open(caller, args);
-    const result = store.recordDecision({
-      ...args, projectId: args.projectId ?? projectId, actorId: this.actorOf(caller),
-    });
-    this.#refreshMirror(store, workspace, args.projectId ?? projectId);
+    const result = store.withConversation({conversationId:this.actorOf(caller)},()=>store.recordDecision({
+      ...args, projectId: projectId, actorId: this.actorOf(caller),
+    }));
+    this.#refreshMirror(store, workspace, projectId);
     return { workspace: workspaceId(workspace), ...result };
   }
 
   /** Complete a task once evidence covers every acceptance criterion. */
   completeTask(caller, args) {
     const { store, workspace, projectId } = this.#open(caller, args);
-    const result = store.completeTask({
-      ...args, projectId: args.projectId ?? projectId, actorId: this.actorOf(caller),
-    });
-    this.#refreshMirror(store, workspace, args.projectId ?? projectId);
+    const result = store.withConversation({conversationId:this.actorOf(caller)},()=>store.completeTask({
+      ...args, projectId: projectId, actorId: this.actorOf(caller),
+    }));
+    this.#refreshMirror(store, workspace, projectId);
     return { workspace: workspaceId(workspace), ...result };
   }
 
@@ -605,7 +626,7 @@ export class SharedStateService {
       const workspace = describeWorkspace(root, this.#router.dataRoot);
       return {
         workspace: workspaceId(workspace),
-        projectId: args.projectId ?? this.projectOf(caller) ?? workspace.name,
+        projectId: this.projectOf(caller) ?? workspace.name,
         databasePath: workspace.databasePath,
       };
     } catch {

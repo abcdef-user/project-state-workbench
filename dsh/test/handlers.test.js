@@ -316,11 +316,12 @@ test('a session declaration sets the project default without locking the argumen
   assert.equal(service.setProject('session-a', 'math'), 'math');
   service.createTask(a, { taskId: 't1', goal: '在 math 里' });
   assert.equal(service.surface(a, {}).surface.projectId, 'math');
-  assert.equal(service.surface(b, {}).surface.projectId, 'alpha', 'other sessions keep their own default');
+  assert.equal(service.projectOf(b), null, 'session declarations stay private');
+  assert.equal(service.surface(b, {}).surface.projectId, 'math', 'discover the sole active project');
   // An explicit argument still wins over the declaration.
   assert.equal(service.surface(a, { projectId: 'alpha' }).surface.tasks.length, 0);
   assert.equal(service.setProject('session-a', null), null);
-  assert.equal(service.surface(a, {}).surface.projectId, 'alpha', 'clearing the declaration restores the default');
+  assert.equal(service.surface(a, {}).surface.projectId, 'math', 'clearing the declaration restores automatic selection');
 });
 
 test('mirror file names are filesystem-safe', () => {

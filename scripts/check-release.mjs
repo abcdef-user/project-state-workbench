@@ -46,7 +46,7 @@ for (const file of files) {
   const content = bytes.toString('utf8');
   for (const [rule, pattern] of secretRules) if (pattern.test(content)) violations.push({ file: name, rule });
 }
-for (const name of ['store.js', 'surface.js', 'workspace-store.js']) {
+for (const name of readdirSync(join(auditRoot, 'core')).filter(name => name.endsWith('.js'))) {
   const hash = path => createHash('sha256').update(readFileSync(path)).digest('hex');
   if (hash(join(auditRoot, 'core', name)) !== hash(join(auditRoot, 'workbench/app/engine', name)))
     violations.push({ file: `workbench/app/engine/${name}`, rule: 'engine-copy-drift' });

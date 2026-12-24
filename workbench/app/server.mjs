@@ -29,7 +29,12 @@ export async function createWorkbench(options={}){
     try{
       if(req.method==='GET'&&url.pathname==='/api/health')return json(res,200,{app:APP_ID,version:VERSION,pid:process.pid,dataDirectory:manager.dataDirectory});
       if(req.method==='GET'&&url.pathname==='/api/projects')return json(res,200,await projects.catalog());
-      if(req.method==='GET'&&url.pathname==='/api/state')return json(res,200,{...await projects.state(url.searchParams.get('project')),baseUrl});
+      if(req.method==='GET'&&url.pathname==='/api/details'){
+        const q=url.searchParams;
+        return json(res,200,await projects.details(q.get('project'),{revision:Number(q.get('revision')),section:q.get('section'),
+          id:q.get('id'),at:q.has('at')?Number(q.get('at')):undefined,offset:Number(q.get('offset')||0)}));
+      }
+      if(req.method==='GET'&&url.pathname==='/api/state')return json(res,200,{...await projects.state(url.searchParams.get('project'),url.searchParams.has('revision') ? Number(url.searchParams.get('revision')) : undefined),baseUrl});
       if(req.method==='POST'&&['/api/project','/api/change'].includes(url.pathname)){
         if(req.headers.origin!==baseUrl||req.headers['x-project-board']!=='1'||!String(req.headers['content-type']||'').startsWith('application/json'))return json(res,403,{error:'请从项目工作台页面保存。'});
         let size=0,chunks=[];for await(const chunk of req){size+=chunk.length;if(size>400000)throw problem('INVALID_INPUT','提交内容过长。');chunks.push(chunk);}
@@ -38,6 +43,7 @@ export async function createWorkbench(options={}){
         if(body.action==='pick-folder')return json(res,200,{ok:true,...await(options.pickFolder||nativePickFolder)()});
         if(body.action==='open')return json(res,200,await projects.open(body));
         if(body.action==='create')return json(res,200,await projects.open(body,'create'));
+        if(['manage-project','merge-preview','merge','rebind-preview','rebind'].includes(body.action))return json(res,200,await projects.manage(body));
         if(body.action==='switch')return json(res,200,await projects.switch(body.key));
         if(['open-state-folder','open-program-folder'].includes(body.action)){
           const folder=body.action==='open-state-folder'?projects.stateFolder(body.sourceId):manager.environment.workbenchDirectory;

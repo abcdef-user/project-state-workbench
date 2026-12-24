@@ -1,6 +1,6 @@
-import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync, statSync, renameSync } from "node:fs";
+import { dirname, basename, join, resolve } from "node:path";
 import { ProjectStateStore, StateError } from "./store.js";
 
 function requireWorkspaceRoot(value) {
@@ -16,6 +16,7 @@ function requireWorkspaceRoot(value) {
 function canonicalWorkspaceRoot(workspaceRoot) {
   const absolute = resolve(requireWorkspaceRoot(workspaceRoot));
   try {
+    if (!statSync(absolute).isDirectory()) throw new StateError("WORKSPACE_NOT_FOUND","请选择项目文件夹");
     return realpathSync.native(absolute);
   } catch (error) {
     if (!['ENOENT', 'ENOTDIR'].includes(error.code)) throw error;
@@ -50,8 +51,26 @@ function recoveryIdentity(value) {
   const canonical = join(ancestor, ...missing);
   return process.platform === 'win32' ? canonical.toLowerCase() : canonical;
 }
+const normalized = recoveryIdentity;
+function metadataOf(stateDirectory) {
+  try { return JSON.parse(readFileSync(join(stateDirectory,'workspace.json'),'utf8')); }
+  catch { return null; }
+}
+function retainedWorkspace(rootPath,dataRoot) {
+  const matches=[];
+  for (const entry of existsSync(dataRoot)?readdirSync(dataRoot,{withFileTypes:true}):[]) {
+    if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+    const stateDirectory=join(resolve(dataRoot),entry.name), m=metadataOf(stateDirectory);
+    if (typeof m?.rootPath!=='string' || normalized(m.rootPath)!==normalized(rootPath)) continue;
+    const databasePath=join(stateDirectory,'state.db');
+    if (!existsSync(databasePath)) continue;
+    matches.push({workspaceId:entry.name,name:basename(m.rootPath),rootPath:m.rootPath,stateDirectory,databasePath});
+  }
+  if (matches.length>1) throw new StateError('WORKSPACE_CONFLICT','此路径对应多个记录库，请先核对工作区');
+  return matches[0];
+}
 
-export function describeWorkspace(workspaceRoot, dataRoot) {
+export function describeWorkspace(workspaceRoot, dataRoot, {rebindFrom} = {}) {
   const rootPath = canonicalWorkspaceRoot(workspaceRoot);
   const identity = process.platform === "win32"
     ? rootPath.replaceAll("\\", "/").toLowerCase()
@@ -60,6 +79,16 @@ export function describeWorkspace(workspaceRoot, dataRoot) {
   const name = basename(rootPath);
   const workspaceId = `${workspaceSlug(rootPath)}-${hash}`;
   const stateDirectory = join(resolve(dataRoot), workspaceId);
+  const old = metadataOf(stateDirectory);
+  if (old && (!rebindFrom || normalized(stateDirectory)!==normalized(rebindFrom)) && typeof old.rootPath==='string' && normalized(old.rootPath)!==normalized(rootPath)) {
+    const retained=retainedWorkspace(rootPath,dataRoot);
+    if (retained) return retained;
+    throw new StateError('WORKSPACE_MOVED','该工作区已重新关联，请使用新的项目路径',{rootPath:old.rootPath});
+  }
+  if (!existsSync(join(stateDirectory,'state.db'))) {
+    const retained=retainedWorkspace(rootPath,dataRoot);
+    if (retained) return retained;
+  }
   return {
     workspaceId,
     name,
@@ -84,6 +113,34 @@ function ensureWorkspaceMetadata(workspace) {
   }
 }
 
+// A rebind changes only the location in metadata. The SQLite file, stable id,
+// archived projects, original source files and exports all stay where they are.
+export function rebindWorkspace({stateDirectory,oldRoot,newRoot,preview=true}) {
+  const metadata=metadataOf(stateDirectory);
+  if (typeof metadata?.rootPath!=='string' || normalized(metadata.rootPath)!==normalized(oldRoot)
+      || !existsSync(join(stateDirectory,'state.db'))) throw new StateError('WORKSPACE_CONFLICT','工作区绑定已变化，请重新预览');
+  const rootPath=canonicalWorkspaceRoot(newRoot);
+  if (normalized(oldRoot)===normalized(rootPath)) throw new StateError('INVALID_INPUT','请选择新的项目目录');
+  const dataRoot=resolve(stateDirectory,'..');
+  const destination=describeWorkspace(rootPath,dataRoot,{rebindFrom:stateDirectory});
+  if (normalized(destination.stateDirectory)!==normalized(stateDirectory) &&
+      (existsSync(destination.databasePath) || existsSync(join(destination.stateDirectory,'workspace.json'))))
+    throw new StateError('WORKSPACE_CONFLICT','目标目录已有其他共享记录，不能覆盖');
+  const result={workspaceId:basename(stateDirectory),rootPath,previousRoot:metadata.rootPath};
+  if (preview) return result;
+  const file=join(stateDirectory,'workspace.json'),temp=file+'.'+randomUUID()+'.tmp';
+  writeFileSync(temp,JSON.stringify({...metadata,...result,name:basename(rootPath),movedAt:new Date().toISOString()},null,2)+'\n','utf8');
+  renameSync(temp,file);
+  return result;
+}
+
+export function assertBinding(workspace) {
+  if (!workspace) return;
+  const metadata=metadataOf(workspace.stateDirectory);
+  if (typeof metadata?.rootPath!=='string'||normalized(metadata.rootPath)!==normalized(workspace.rootPath))
+    throw new StateError('WORKSPACE_MOVED','工作区绑定已变更，请重新打开会话');
+}
+
 export class WorkspaceStoreRouter {
   constructor({ dbPath = null, dataRoot = null, defaultWorkspaceRoot = null } = {}) {
     this.dbPath = dbPath;
@@ -104,22 +161,9 @@ export class WorkspaceStoreRouter {
       workspace = describeWorkspace(root, this.dataRoot);
     } catch (error) {
       if (error.code !== 'WORKSPACE_NOT_FOUND') throw error;
-      const requestedIdentity = recoveryIdentity(root);
-      const matches = [];
-      for (const entry of existsSync(this.dataRoot) ? readdirSync(this.dataRoot, { withFileTypes: true }) : []) {
-        if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
-        const stateDirectory = join(this.dataRoot, entry.name);
-        let metadata;
-        try { metadata = JSON.parse(readFileSync(join(stateDirectory, 'workspace.json'), 'utf8')); }
-        catch { continue; }
-        if (typeof metadata.rootPath !== 'string' || recoveryIdentity(metadata.rootPath) !== requestedIdentity) continue;
-        const databasePath = join(stateDirectory, 'state.db');
-        if (!existsSync(databasePath)) continue;
-        matches.push({ workspaceId: entry.name, name: basename(metadata.rootPath), rootPath: metadata.rootPath,
-          stateDirectory, databasePath, recovered: true });
-      }
-      if (matches.length !== 1) throw error;
-      workspace = matches[0];
+      const match=retainedWorkspace(root,this.dataRoot);
+      if (!match) throw error;
+      workspace = {...match,recovered:true};
     }
     ensureWorkspaceMetadata(workspace);
     let store = this.stores.get(workspace.workspaceId);

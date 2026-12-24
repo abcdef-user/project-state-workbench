@@ -1,3 +1,12 @@
+# Source 0.2.0
+
+Windows, Node.js 24.18.1. Tests used temporary workspaces. Installer binaries were not rebuilt.
+
+- `npm test` passed 98 tests.
+- `npm run test:workbench` passed 22 workbench and 19 viewer checks.
+- `python server/test/browser.py` passed 10 scenarios with Playwright and Chromium.
+- `node scripts/verify-runtime.mjs server/src/mcp-server.js dsh/lib/index.js workbench/app/wsl-worker.mjs` verified cross-adapter writes and reads.
+
 # Initial source release checks
 
 Checked on 2026-11-02 using Node.js 24.18.1 on Windows. These results describe this prepared source revision, not every possible deployment.

@@ -7,7 +7,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import * as z from "zod/v4";
 import { BATCH_MAX_OPS, BATCH_OPS, StateError } from "./store.js";
-import { WorkspaceStoreRouter } from "./workspace-store.js";
+import { WorkspaceStoreRouter, assertBinding } from "./workspace-store.js";
 
 const moduleDir = dirname(fileURLToPath(import.meta.url));
 const defaultDataRoot = join(moduleDir, "..", "data", "workspaces");
@@ -31,7 +31,7 @@ const router = new WorkspaceStoreRouter({
 const EMIT_STRUCTURED_CONTENT = process.env.PROJECT_STATE_STRUCTURED_CONTENT === "1";
 
 const server = new McpServer(
-  { name: "project-shared-state", version: "0.5.2" },
+  { name: "project-shared-state", version: "0.6.0" },
   {
     // Keep this SHORT. The host prepends the server instructions to EVERY tool
     // description, so a long paragraph is paid once per tool per catalog dump
@@ -43,12 +43,8 @@ const server = new McpServer(
 const sessions = new Map();
 
 const optionalRevision = z.number().int().nonnegative().optional();
-/**
- * Optional on every tool: omitted means "the project this conversation opened",
- * which defaults to the workspace directory name — the SAME default the DSH
- * adapter uses, so an unnamed project is shared across harnesses instead of
- * splitting into two namespaces.
- */
+// Open the sole active project, or use the directory name for a new workspace.
+// All later calls are bound to that selected project.
 const projectIdSchema = z.string().min(1).optional();
 const workspaceRootSchema = z.string().min(1).describe(
   "Absolute root path of the current workspace. Required to select its isolated state database.",
@@ -82,9 +78,10 @@ function useStore(params, action) {
     ...session.taskId && !params.taskId ? { taskId: session.taskId } : {},
   };
   const { store, workspace } = session.opened;
+  assertBinding(workspace);
   // The workspace is handed to the action so a batched read can carry the same
   // shape as its standalone tool, not just the batch envelope.
-  const result = action(store, scopedParams, workspace);
+  const result = store.withConversation({...session,scopeTask:session.taskId},()=>action(store, scopedParams, workspace));
   if (!workspace) return result;
   return {
     ...result,
@@ -114,13 +111,17 @@ async function response(action) {
 }
 
 server.registerTool("project_open_session", {
-  description: "Enable shared state after the user explicitly selects/attaches this plugin or asks to use shared state in the current conversation.",
+  description: "Enable after explicit selection or request. Give the conversation a short title. Start from the returned brief, search project_inspect before duplicating work.",
   inputSchema: {
     workspaceRoot: workspaceRootSchema,
+    conversationId:z.string().trim().min(1).max(160).optional().describe('Optional stable conversation label, separate from any token.'),
+    conversationTitle:z.string().max(120).optional(),
+    brief: z.boolean().optional().describe('Return handoff, recent sources and next work. Defaults to true.'),
     projectId: projectIdSchema,
     taskId: z.string().min(1).optional(),
   },
 }, (params) => response(() => {
+  if (sessions.has(params.conversationId) || sessions.has(params.conversationTitle?.trim())) throw new StateError('INVALID_INPUT','请使用独立的对话标识');
   const opened = router.open(params.workspaceRoot);
   const { workspace } = opened;
   const sessionToken = randomUUID();
@@ -128,7 +129,9 @@ server.registerTool("project_open_session", {
     sessionToken,
     opened,
     workspaceRoot: params.workspaceRoot,
-    projectId: params.projectId ?? workspace?.name ?? 'default',
+    conversationId:params.conversationId || randomUUID(),
+    conversationTitle:params.conversationTitle?.trim() || '',
+    projectId: opened.store.resolveProject(params.projectId, workspace?.name ?? 'default'),
     taskId: params.taskId ?? null,
     openedAt: new Date().toISOString(),
   };
@@ -136,6 +139,8 @@ server.registerTool("project_open_session", {
   return {
     enabled: true,
     sessionToken,
+    conversationId:session.conversationId,
+    ...(params.brief!==false ? {overview:opened.store.getSurface({projectId:session.projectId, taskId:session.taskId,view:'brief'})} : {}),
     scope: { projectId: session.projectId, taskId: session.taskId },
     workspace: workspace ? {
       workspaceId: workspace.workspaceId,
@@ -159,20 +164,29 @@ server.registerTool("project_get_surface", {
     sessionToken: sessionTokenSchema,
     projectId: projectIdSchema,
     taskId: z.string().min(1).optional(),
+    view:z.enum(['full','brief']).optional(),
     recentEventLimit: z.number().int().min(1).max(200).optional(),
     limit: z.number().int().min(1).max(100).optional(),
-    offsets: z.object(Object.fromEntries(['tasks', 'artifacts', 'operations', 'decisions', 'recentEvents']
+    offsets: z.object(Object.fromEntries(['tasks', 'artifacts', 'operations', 'decisions', 'contributions', 'recentEvents']
       .map((key) => [key, z.number().int().nonnegative().optional()]))).optional(),
     expectedRevision: optionalRevision,
   },
 }, (params) => response(() => useStore(params, (store, scoped) => store.getSurface(scoped))));
 
+const taskOptions = z.object({
+  phaseId:z.string().nullable().optional(), administrative:z.boolean().optional(),
+  priority:z.number().int().min(1).max(5).optional(), weight:z.number().positive().optional(),
+  dependsOn:z.array(z.string()).optional(), milestone:z.boolean().optional(),
+  blockReason:z.string().optional(), review:z.boolean().optional(),
+}).strict();
+
 server.registerTool("project_create_task", {
-  description: "Create a project task with explicit acceptance criteria.",
+  description: "Register a deliverable with acceptance criteria. Log routine steps as operations. Set options.phaseId if known. Goals and phases may emerge later.",
   inputSchema: {
     sessionToken: sessionTokenSchema,
     projectId: projectIdSchema,
     taskId: z.string().min(1),
+    options: taskOptions.optional(),
     goal: z.string().min(1),
     acceptanceCriteria: z.array(z.string().min(1)).default([]),
     actorId: z.string().min(1).default("system"),
@@ -282,12 +296,71 @@ server.registerTool("project_complete_task", {
  * `passthrough` matters — anything else would strip the operation-specific
  * fields before the handler ever sees them.
  */
+const projectParams = {sessionToken:sessionTokenSchema,projectId:projectIdSchema};
+const editParams = {...projectParams,actorId:z.string().min(1),expectedRevision:z.number().int().nonnegative()};
+const forbidNarrow = (params) => {
+  if (requireSession(params).taskId) throw new StateError('SESSION_SCOPE_VIOLATION','请使用项目级会话');
+};
+server.registerTool('project_inspect', {
+  description:'Browse conversations, search library by query or conversationId, read overview, checks, settings or inactive items. For one full record use library, kind, id, limit=1.',
+  inputSchema:{...projectParams, section:z.enum(['overview','checks','settings','items','conversations','library']).optional(),
+    visibility:z.enum(['active','archived','hidden','trashed']).optional(),
+    query:z.string().optional(),conversationId:z.string().optional(),id:z.string().optional(),
+    kind:z.enum(['task','decision','artifact','operation','contribution','project']).optional(),offset:optionalRevision,
+    limit:z.number().int().min(1).max(100).optional(),expectedRevision:optionalRevision}
+}, params=>response(()=>{forbidNarrow(params);return useStore(params,(store,p)=>store.inspectProject(p));}));
+
+server.registerTool('project_contribute', {
+  description:'Share a finding, document, result or open question. Cite paths or HTTP(S) links in refs. No task required. To revise, provide contributionId and expectedRevision.',
+  inputSchema:{...projectParams,actorId:z.string().min(1),expectedRevision:optionalRevision,
+    contributionId:z.string().optional(),category:z.enum(['finding','document','result','question']),
+    title:z.string(),summary:z.string(),refs:z.array(z.string()).optional(),taskId:z.string().optional(),decisionId:z.string().optional()}
+},params=>response(()=>useStore(params,(store,p)=>store.recordContribution(p))));
+
+server.registerTool('project_configure', {
+  description:'Patch only supplied project fields. phases replaces the list. Hand off results and next steps before leaving.',
+  inputSchema:{...editParams,settings:z.object({
+    name:z.string().optional(),goal:z.string().optional(),description:z.string().optional(),
+    aliases:z.array(z.string()).optional(),taskPrefix:z.string().optional(),
+    progressMode:z.enum(['count','weighted','hidden']).optional(),
+    phases:z.array(z.object({id:z.string(),name:z.string(),text:z.string().optional(),tasks:z.array(z.string()).optional(),weight:z.number().optional()})).optional(),
+    administrativeTaskIds:z.array(z.string()).optional(),
+    handoff:z.object({current:z.string().optional(),results:z.string().optional(),blockers:z.string().optional(),next:z.string().optional()}).optional()
+  }).strict()}
+},params=>response(()=>{forbidNarrow(params);return useStore(params,(store,p)=>store.configureProject(p));}));
+
+server.registerTool('project_edit_task', {
+  description:'Update a task or reopen a completed task with a reason. Priority 5 is highest. Clear a block with an empty blockReason.',
+  inputSchema:{...editParams,taskId:z.string(),expectedTaskVersion:z.number().int().positive(),reopen:z.boolean().optional(),
+    goal:z.string().optional(),acceptanceCriteria:z.array(z.string()).optional(),reason:z.string().optional(), options:taskOptions.optional()}
+},params=>response(()=>useStore(params,(store,p)=>p.reopen?store.reopenTask(p):store.updateTask(p))));
+
+server.registerTool('project_manage', {
+  description:'Manage records in this project. Only purge after explicit user confirmation, from trash with confirmation=projectId. Task purge includes attached records. Files are kept. To mark one verified abandoned operation failed, use abandon, reason and confirmation=operationId. Never stops an external process.',
+  inputSchema:{...editParams,action:z.enum(['hide','archive','trash','restore','undo','purge','abandon']),reason:z.string().optional(),
+    items:z.array(z.object({kind:z.enum(['project','task','artifact','operation','decision','contribution']),id:z.string(),previous:z.string().optional()})).min(1).max(200),
+    confirmation:z.string().optional()}
+},params=>response(()=>{forbidNarrow(params);return useStore(params,(store,p)=>store.manageItems(p));}));
+
+// Both scopes must be independently opened. The target session alone cannot read a source.
+server.registerTool('project_merge', {
+  description:'Preview a same-workspace merge. To import and archive source confirm sourceId and both revisions after approval.',
+  inputSchema:{...projectParams,actorId:z.string(),sourceSessionToken:sessionTokenSchema,preview:z.boolean().optional(),
+    sourceRevision:optionalRevision,expectedRevision:optionalRevision,confirmation:z.string().optional()}
+},params=>response(()=>{
+  forbidNarrow(params);
+  const source=requireSession({sessionToken:params.sourceSessionToken});
+  if (source.taskId || source.opened.store!==requireSession(params).opened.store)
+    throw new StateError('SESSION_SCOPE_VIOLATION','请分别选择同一工作区内的两个项目');
+  return useStore(params,(store,p)=>store.mergeProject({...p,sourceId:source.projectId}));
+}));
+
 const batchOpSchema = z.object({
   op: z.enum(BATCH_OPS),
 }).passthrough();
 
 server.registerTool("project_apply_batch", {
-  description: "Apply several shared-state operations in ONE round trip, in order; reads (`surface`, `getOperation`) and writes may mix, and later operations see earlier ones. PREFER THIS over one call per operation: every separate tool call costs a full model request carrying the whole conversation, so a registration split across 10 calls costs ~10x a registration batched into one. The whole batch is one transaction with one `expectedRevision` check; a failing operation rolls the batch back unless `continueOnError` is set. `actorId` and the session task scope are defaults for operations that omit them.",
+  description: "Prefer one batch per milestone. Record contributions (recordContribution), deliverables or handoffs as needed. Read surface(view=brief). Pass expectedRevision and actorId. Atomic unless continueOnError. compact omits verbose write results.",
   inputSchema: {
     sessionToken: sessionTokenSchema,
     projectId: projectIdSchema,
@@ -295,11 +368,20 @@ server.registerTool("project_apply_batch", {
     actorId: z.string().min(1).optional(),
     expectedRevision: optionalRevision,
     continueOnError: z.boolean().optional(),
+    compact: z.boolean().optional(),
     ops: z.array(batchOpSchema).min(1).max(BATCH_MAX_OPS).describe(
       "Ordered operations. Each is `{op, ...arguments of that operation}`.",
     ),
   },
 }, (params) => response(() => useStore(params, (store, scoped, workspace) => {
+  const session = requireSession(params);
+  for (const entry of params.ops) {
+    if ((entry.projectId!==undefined && entry.projectId!==session.projectId) ||
+        (session.taskId && (['inspectProject','configureProject','manageItems'].includes(entry.op)
+          || (entry.taskId!==undefined && entry.taskId!==session.taskId)))) {
+      throw new StateError('SESSION_SCOPE_VIOLATION','批量操作超出当前会话范围');
+    }
+  }
   const ops = params.ops.map(({ op, ...args }) => ({
     op,
     // Batch-level defaults only; an operation's own value always wins. For
@@ -317,6 +399,14 @@ server.registerTool("project_apply_batch", {
     ops,
     continueOnError: Boolean(params.continueOnError),
   });
+  if (params.compact) {
+    return {...batch,results:batch.results.map(row=>{
+      if (!row.ok || ['surface','getOperation','inspectProject'].includes(row.op)) return row;
+      const {revision,taskId,task,operation,decision,duplicate,count,undo} = row.result;
+      return {...row,result:{revision,taskId:taskId??task?.taskId,version:task?.version??row.result.version,
+        contributionId:row.result.contributionId,operationId:operation?.operationId,decisionId:decision?.decisionId,duplicate,count,undo}};
+    })};
+  }
   if (!workspace) return batch;
   // A batched read must look like `project_get_surface`, which returns the
   // surface fields with the workspace alongside them.
@@ -336,7 +426,10 @@ server.registerTool("project_apply_batch", {
   return { ...batch, results };
 })));
 
-// MCP clients that surface prompts can expose these as quick commands.
+// ── 斜杠命令 ────────────────────────────────────────────────────────────────
+// MCP 的 prompt 在 Claude Code 里呈现为 /mcp__project_state__<名字>。
+// 这里只负责把"该做什么"写成固定指令，真正的读写仍由工具完成。
+
 server.registerPrompt(
   "shared_on",
   {
@@ -344,7 +437,7 @@ server.registerPrompt(
     description: "在当前对话开启共享状态，并绑定到指定的工作区与项目。",
     argsSchema: {
       workspaceRoot: z.string().optional().describe("工作区绝对路径；留空则依据当前对话判断"),
-      projectId: z.string().optional().describe("项目 id；留空则使用会话默认项目"),
+      projectId: z.string().optional().describe("项目 id；留空则读取已有项目后向用户确认"),
     },
   },
   ({ workspaceRoot, projectId }) => {
@@ -353,7 +446,7 @@ server.registerPrompt(
       : "workspaceRoot 取当前对话所在项目的绝对路径；无法确定时先问用户，不要猜";
     const pj = projectId && projectId.trim()
       ? `projectId 使用 ${projectId.trim()}`
-      : "省略 projectId，使用当前工作区的默认项目；要切换项目时请用户指明";
+      : "可省略 projectId，若有多个候选则从 PROJECT_CHOICE_REQUIRED 里选择已有项目";
     return {
       messages: [{
         role: "user",
@@ -363,13 +456,13 @@ server.registerPrompt(
             "请为当前对话开启共享状态。",
             "",
             "步骤：",
-            `1. ${ws}。请核对这是用户要打开的工作区。`,
+            `1. ${ws}。该路径必须与已有工作区完全一致，否则会新建一个空库，旧记录看不见。`,
             `2. ${pj}。`,
             "3. 调用 project_open_session，取得 sessionToken。",
             "4. 记住 sessionToken，本次对话后续所有读写都携带它；不要写进任何文件，也不要出现在最终回复里。",
-            "5. 调用 project_get_surface 读取现状，再开始工作。",
+            "5. 开启时指定 brief=true。已有目标、阶段按需登记。用 project_inspect 搜索资料。用 project_apply_batch 记录独立任务、认识、原文引用或决定，在关键节点更新交接。",
             "",
-            "需要写入时，使用当前会话的协作身份；若状态可能已被他人修改，带上刚读到的 expectedRevision。",
+            "actorId 一律使用 claude。写入前若状态可能已被他人修改，带上刚读到的 expectedRevision。",
           ].join("\n"),
         },
       }],
@@ -416,8 +509,8 @@ server.registerPrompt(
         text: [
           "请读取并简要报告当前共享状态。",
           "",
-          `1. 若本次对话尚未取得 sessionToken，在确认工作区绝对路径后调用 project_open_session。`,
-          `2. 调用 project_get_surface 读取共享面${projectId && projectId.trim() ? `，projectId 使用 ${projectId.trim()}` : ""}。`,
+          `1. 若本次对话尚未取得 sessionToken，先调用 project_open_session${projectId && projectId.trim() ? `，projectId 使用 ${projectId.trim()}` : ""}。`,
+          "2. 调用 project_get_surface 读取共享面。",
           "3. 报告：未完成任务（含验收条件未满足的）、最近的决策、文件版本变化、以及阻塞点。",
           "4. 只读，不要在这次调用中写入任何状态。",
         ].join("\n"),

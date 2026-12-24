@@ -1,12 +1,12 @@
 // Summaries are bounded independently of stored historical payload sizes.
 export const SURFACE_BYTES = 48 * 1024;
-export const COLLECTIONS = ['tasks', 'artifacts', 'operations', 'decisions', 'recentEvents'];
+export const COLLECTIONS = ['tasks', 'artifacts', 'operations', 'decisions', 'contributions', 'recentEvents'];
 const bytes = (value) => Buffer.byteLength(JSON.stringify(value));
 
 export function summarize(value, budget = 4096) {
   const copy = { ...value };
   const omittedFields = [];
-  const identity = new Set(['projectId', 'taskId', 'operationId', 'decisionId', 'eventId', 'path']);
+  const identity = new Set(['projectId', 'taskId', 'operationId', 'decisionId', 'contributionId', 'eventId', 'path']);
   for (const key of Object.keys(copy).sort((a, b) => bytes(copy[b]) - bytes(copy[a]))) {
     if (bytes(copy) <= budget) break;
     if (identity.has(key)) continue;

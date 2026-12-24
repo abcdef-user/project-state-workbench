@@ -5,6 +5,8 @@ import { StateError } from "./store.js";
 import { WorkspaceStoreRouter } from "./workspace-store.js";
 
 const aliases = {
+  'record-contribution':'recordContribution', 'inspect-project':'inspectProject', 'configure-project':'configureProject',
+  'update-task':'updateTask','reopen-task':'reopenTask','manage-items':'manageItems','merge-project':'mergeProject',
   "create-task": "createTask",
   create_task: "createTask",
   "get-surface": "getSurface",
@@ -45,7 +47,8 @@ export function dispatch(store, method, params) {
   if (!Object.values(aliases).includes(resolved)) {
     throw new StateError("UNKNOWN_METHOD", `unknown method: ${method}`);
   }
-  return store[resolved](params ?? {});
+  const call=()=>store[resolved](params ?? {});
+  return params?.conversationId && resolved!=='inspectProject' ? store.withConversation(params,call) : call();
 }
 
 async function main() {
@@ -78,9 +81,8 @@ async function main() {
     if (args.length > 0) {
       const method = args[0];
       const params = args[1] ? JSON.parse(args[1]) : {};
-      // Same default as the MCP and DSH adapters: an omitted projectId means
-      // "this workspace's project", named after the workspace directory.
-      if (params.projectId === undefined && workspace) params.projectId = workspace.name;
+      // Share the active-project selection policy with MCP and DSH.
+      if (workspace) params.projectId = store.resolveProject(params.projectId,workspace.name);
       const result = dispatch(store, method, params);
       process.stdout.write(`${JSON.stringify({
         ok: true,
@@ -102,7 +104,7 @@ async function main() {
       try {
         request = JSON.parse(line);
         const params = request.params ?? {};
-        if (params.projectId === undefined && workspace) params.projectId = workspace.name;
+        if (workspace) params.projectId = store.resolveProject(params.projectId,workspace.name);
         const result = dispatch(store, request.method, params);
         process.stdout.write(`${JSON.stringify({ id: request.id ?? null, ok: true, result })}\n`);
       } catch (error) {

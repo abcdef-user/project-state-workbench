@@ -8,7 +8,7 @@ export async function createReadOnlyViewer({upstream,port=0,publicHost,allowedLo
   if(backend.hostname!=='127.0.0.1'||backend.protocol!=='http:')throw new Error('只读入口必须连接本机工作台。');
   if(publicHost&&(!/^[a-z0-9.-]+\.ts\.net(?::\d+)?$/i.test(publicHost)||!allowedLogin))throw new Error('远程入口须配置有效域名和获准查看的登录账号。');
   if(!['http','https'].includes(scheme))throw new Error('查看入口协议无效。');
-  const paths=new Set(['/','/index.html','/app.js','/style.css','/api/projects','/api/state','/api/health']);
+  const paths=new Set(['/','/index.html','/app.js','/style.css','/api/projects','/api/state','/api/details','/api/health']);
   let baseUrl;
   const json=(res,status,value)=>{res.setHeader('Cache-Control','no-store');staticReply(res.req,res,status,'application/json; charset=utf-8',Buffer.from(JSON.stringify(value),'utf8'));};
   const staticReply=(req,res,status,type,body)=>{
@@ -29,9 +29,9 @@ export async function createReadOnlyViewer({upstream,port=0,publicHost,allowedLo
       const url=new URL(req.url,baseUrl);
       if(!paths.has(url.pathname))return json(res,404,{error:'没有这个页面。'});
       if(url.pathname==='/api/health')return json(res,200,{app:'project-workbench-viewer',readOnly:true});
-      const projectPage=['/','/index.html','/api/state'].includes(url.pathname);
+      const projectPage=['/','/index.html','/api/state','/api/details'].includes(url.pathname);
       if(!projectPage&&url.search)return json(res,400,{error:'查看请求无效。'});
-      if(projectPage&&[...url.searchParams.keys()].some(key=>key!=='project'))return json(res,400,{error:'查看请求无效。'});
+      if(projectPage&&[...url.searchParams.keys()].some(key=>key!=='project' && !(url.pathname==='/api/state' && key==='revision') && !(url.pathname==='/api/details' && ['section','id','revision','at','offset'].includes(key))))return json(res,400,{error:'查看请求无效。'});
       const target=new URL(url.pathname+url.search,backend);
       const response=await fetch(target,{redirect:'error',signal:AbortSignal.timeout(40000),headers:{Accept:req.headers.accept||'*/*'}});
       if(url.pathname.startsWith('/api/')){

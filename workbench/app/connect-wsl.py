@@ -19,7 +19,8 @@ args = parser.parse_args()
 app = Path(__file__).resolve().parent
 bundle = io.BytesIO()
 with zipfile.ZipFile(bundle, "w", zipfile.ZIP_DEFLATED) as archive:
-    for name in ["wsl-worker.mjs", "manager.mjs", "project-store.mjs", "engine/store.js", "engine/surface.js", "engine/workspace-store.js"]:
+    for name in ["wsl-worker.mjs", "manager.mjs", "project-store.mjs", "engine/store.js", "engine/surface.js", "engine/workspace-store.js",
+                 "engine/board.js", "engine/error.js", "engine/lifecycle.js", "engine/merge.js", "engine/contributions.js"]:
         archive.write(app / name, "app/" + name)
     archive.writestr("package.json", '{"type":"module"}\n')
 payload = {"root": args.linux_root, "fixture": args.fixture, "bundle": base64.b64encode(bundle.getvalue()).decode()}

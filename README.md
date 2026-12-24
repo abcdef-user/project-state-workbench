@@ -4,6 +4,8 @@
 
 共享状态工作台把任务、验收条件、决策和工作记录保存在本地，供不同对话围绕同一个项目接续协作。你可以在网页工作台查看和修改项目状态，AI 可以在启用了共享状态的对话中读取和登记进展。
 
+**源码版 0.2.0** 支持按对话查看贡献和交接。探索阶段可以先记发现或引用，确定交付物后再登记到任务总览。误删的记录可以从回收站恢复。详见[对话协作指南](docs/conversations.md)。下方安装包的功能以对应发布版本为准。
+
 ## 下载与安装
 
 - **Codex · Windows x64**。先安装 Codex，再双击安装包。重启 Codex，在新对话选择「共享状态」。从 Windows 开始菜单打开「共享状态工作台」。 [下载 Codex 安装包](https://github.com/abcdef-user/project-state-workbench/releases/latest/download/Project-State-Workbench-Setup-windows-x64.exe)

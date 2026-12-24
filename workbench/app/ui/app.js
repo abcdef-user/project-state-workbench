@@ -5,17 +5,19 @@
   const $ = selector => document.querySelector(selector);
   const $$ = selector => [...document.querySelectorAll(selector)];
   const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-  const names = { pending: '待办', running: '进行中', completed: '已完成', proposed: '待讨论', accepted: '已确认', invalidated: '已撤销' };
+  const names = { blocked:'受阻',review:'待验收', pending: '待办', running: '进行中', completed: '已完成', proposed: '待讨论', accepted: '已确认', invalidated: '已撤销' };
   const types = {
     task_created: '新增任务', task_claimed: '开始任务', task_released: '退回待办', task_completed: '完成任务',
     task_updated: '修改任务', task_reopened: '重新打开任务', decision_recorded: '新增决定', decision_updated: '修改决定',
     artifact_observed: '登记文件', artifact_changed: '文件变化', operation_succeeded: '操作成功',
-    operation_failed: '操作失败', operation_started: '开始操作', settings_updated: '更新项目设置',
+    operation_abandoned:'结束遗留操作',operation_failed: '操作失败', operation_started: '开始操作', settings_updated: '更新项目设置',
     project_settings_updated: '更新项目设置', settings_saved: '保存项目设置', rules_updated: '更新项目约定',
-    project_created: '新建项目'
+    project_created: '新建项目',project_configured:'更新项目资料',items_hide:'隐藏记录',items_archive:'归档记录',
+    items_trash:'移入回收站',items_restore:'恢复记录',items_undo:'撤销整理',items_purge:'永久删除记录',
+    contribution_added:'新增贡献',contribution_updated:'修订贡献',project_merged:'合并项目',merged_into:'归档来源项目',record_imported:'导入记录'
   };
-  const VIEWS = ['overview', 'tasks', 'decisions', 'history', 'rules', 'settings'];
-  const VIEW_LABELS = { overview: '项目总览', tasks: '任务看板', decisions: '讨论与决定', history: '历史记录', rules: '登记原则', settings: '项目设置' };
+  const VIEWS = ['overview', 'tasks', 'decisions', 'library', 'history', 'rules', 'settings', 'checks', 'organize'];
+  const VIEW_LABELS = { library:'对话与资料', overview: '项目总览', tasks: '任务看板', decisions: '讨论与决定', history: '历史记录', rules: '登记原则', settings: '项目设置',checks:'项目检查',organize:'整理与回收' };
   const initialHash = location.hash.slice(1);
   const initialKey = new URLSearchParams(location.search).get('project');
 
@@ -45,7 +47,7 @@
   let showAdmin = false;
   let decisionFilter = 'all';
   let taskLayout = 'list';
-  let historyRevision = null;
+  let historyRevision = null,historyOffset=0,historyTimer=null,decisionLimit=30;
   let dialogContext = null;
   let dialogBaseline = null;
   let rulesDirty = false;
@@ -55,6 +57,17 @@
   let settingsDraft = null;
   let toastTimer = null;
   let busy = false;
+  let homeShelf='active', recordShelf='active', recordKind='task', recordSearch='', taskFlow='all';
+  let threadId='',libraryQuery='',libraryKind='',libraryLimit=30;
+  const categories={finding:'认识',document:'资料',result:'成果',question:'待解问题'};
+  let projectUndo=[], recordUndo=null;
+  const shelves={active:'当前',hidden:'已隐藏',archived:'已归档',trashed:'回收站'};
+  const labels={hide:'隐藏',archive:'归档',trash:'移入回收站',restore:'恢复',purge:'永久删除',undo:'撤销上次整理'};
+  const kinds={contribution:'对话贡献',task:'任务',decision:'讨论与决定',artifact:'文件登记',operation:'操作记录'};
+  const handoffLabels={current:'正在做',results:'已有成果',blockers:'阻塞与风险',next:'接下来'};
+  const visibility=p=>p.visibility || 'active';
+  const selected=(value,option)=>value===option?' selected':'';
+  const extra=(id)=>`data-id="${esc(id)}"`;
 
   const editable = () => Boolean(live && data && data.canEdit && !sourceError && !readOnly);
   const sourceKind = item => item?.sourceKind === 'wsl' ? 'wsl' : 'windows';
@@ -167,8 +180,8 @@
     });
   }
 
-  function stateRequest(key) {
-    return requestJson(`/api/state?project=${encodeURIComponent(key)}`);
+  function stateRequest(key, revision) {
+    return requestJson(`/api/state?project=${encodeURIComponent(key)}${Number.isSafeInteger(revision)?'&revision='+revision:''}`);
   }
 
   function setBusy(value) {
@@ -194,7 +207,7 @@
     if (home) homeNav?.setAttribute('aria-current', 'page');
     else homeNav?.removeAttribute('aria-current');
 
-    $('#breadcrumb-current').textContent = home ? '全域项目' : VIEW_LABELS[view] || '项目总览';
+    $('#breadcrumb-current').textContent = home ? '工作台' : VIEW_LABELS[view] || '项目总览';
     const crumbProject = $('#breadcrumb-project');
     const crumbSep = $('#breadcrumb-sep-project');
     crumbProject.hidden = home || !data;
@@ -238,33 +251,320 @@
     };
   }
 
+  const optionsFor = shelf => shelf==='active' ? ['hide','archive','trash'] : shelf==='trashed' ? ['restore','purge'] : ['restore','trash'];
+  function shelfTabs(scope,current,list) {
+    return `<div class="shelf-tabs" role="group" aria-label="状态分类">${Object.entries(shelves).map(([id,name])=>
+      `<button type="button" data-action="${scope}-shelf" data-id="${id}" aria-pressed="${current===id}">${name}<b>${list.filter(p=>visibility(p)===id).length}</b></button>`).join('')}</div>`;
+  }
+  function bulkActions(scope,shelf,undo) {
+    return `<label class="bulk-all"><input type="checkbox" data-select-all="${scope}"> 全选</label>
+      <span class="selection-count" aria-live="polite">已选 0 项</span>
+      ${optionsFor(shelf).map(op=>button(labels[op],scope+'-batch',extra(op)+' disabled','compact quiet '+(op==='purge'||op==='trash'?'warn':''))).join('')}
+      ${undo?button('撤销上次整理',scope+'-batch',extra('undo'),'compact text-button'):''}`;
+  }
+  function syncSelection(scope) {
+    const nodes=$$(`[data-${scope}-select]:not(:disabled)`);
+    const count=nodes.filter(n=>n.checked).length;
+    const all=$(`[data-select-all="${scope}"]`);
+    if (!all) return;
+    all.disabled=!nodes.length;
+    all.checked=count>0 && count===nodes.length;
+    all.indeterminate=count>0 && count<nodes.length;
+    $('.selection-count').textContent='已选 '+count+' 项';
+    $$(`[data-action="${scope}-batch"]:not([data-id="undo"])`).forEach(b=>b.disabled=!count);
+  }
+  function projectMenu(key) {
+    const p=projects.find(p=>p.key===key);
+    if (!p || readOnly) return;
+    const peers=projects.filter(t=>t.sourceId===p.sourceId && t.workspaceRoot===p.workspaceRoot && t.key!==key && visibility(t)==='active' && !t.missing);
+    openDialog('项目整理',p.name,`
+      <p class="note-box">${esc(p.projectId)} · ${shelves[visibility(p)]}<br>${esc(p.workspaceRoot)}</p>
+      <p>隐藏或归档后，项目可从首页对应分类中恢复。移入回收站不会删除原文件。</p>
+      ${p.canRebind?`<details class="merge-controls" ${p.missing?'open':''}><summary>重新关联项目文件夹</summary>
+        ${field('新文件夹的完整路径','<input id="rebind-path" autocomplete="off">','文件夹移动后，使用同一来源中的新位置。')}
+        ${button('预览关联','rebind-preview','','quiet compact')}</details>`:''}
+      ${!p.missing && peers.length && visibility(p)==='active'?`<div class="merge-controls">
+        ${field('合并到当前项目',`<select id="merge-source"><option value="">选择同一工作区的来源项目</option>${peers.map(t=>`<option value="${esc(t.key)}">${esc(t.name)} · ${esc(t.projectId)}</option>`).join('')}</select>`)}
+        ${button('预览合并','merge-preview','','quiet compact')}</div>`:''}`,
+      button('取消','close-editor','','quiet')+optionsFor(visibility(p)).map(op=>button(labels[op],'project-single',extra(op),'quiet '+(['trash','purge'].includes(op)?'warn':''))).join(''),{mode:'project',target:p});
+  }
+  async function previewRebind() {
+    const target=dialogContext.target,workspaceRoot=$('#rebind-path').value.trim();
+    if(!workspaceRoot)return formError('请输入已存在的完整目录。');
+    const {result:r}=await projectRequest({action:'rebind-preview',projectKey:target.key,workspaceRoot});
+    openDialog('重新关联工作区','核对 '+r.projects.length+' 个项目',
+      `<p class="note-box">原位置<br>${esc(r.previousRoot)}<br>新位置<br>${esc(r.rootPath)}</p>
+       <p>此工作区的所有项目将共同使用新目录。数据库和原始文件保持原位。绝对路径引用需自行核对，已打开的对话请重新连接。</p>
+       <ul class="review-items">${r.projects.map(t=>`<li>${esc(t.name)} · ${esc(t.projectId)}</li>`).join('')}</ul>`+
+       field('输入项目编号确认 · '+target.projectId,'<input id="rebind-confirm" autocomplete="off">'),
+       button('取消','close-editor','','quiet')+button('确认关联','rebind-commit','','primary'),{mode:'rebind',target,preview:r});
+  }
+  async function commitRebind() {
+    if(busy || readOnly)return;
+    const {target,preview:r}=dialogContext,confirmation=$('#rebind-confirm').value.trim();
+    if(confirmation!==target.projectId)return formError('请输入正确的项目编号。');
+    setBusy(true);
+    try {
+      await projectRequest({action:'rebind',projectKey:target.key,confirmation,workspaceRoot:r.rootPath,projects:r.projects,previousRoot:r.previousRoot});
+      $('#editor').close();projectUndo=[];await loadProjects({silent:true});toast('已重新关联工作区');
+    } catch(e){formError(e.message);}finally{setBusy(false);}
+  }
+  async function previewMerge() {
+    const target=dialogContext.target, sourceKey=$('#merge-source').value;
+    if (!sourceKey) return formError('请先选择来源项目');
+    const {result:r}=await projectRequest({action:'merge-preview',projectKey:target.key,sourceKey,expectedRevision:target.revision});
+    const blocked=r.conflicts.length || r.blockers?.length;
+    openDialog('合并预览',r.sourceName+' → '+r.targetName,`
+      <div class="note-box">保留目标项目的设置和交接。来源项目将归档，原始历史可在归档中查阅。合并不会移动文件，导入的记录无法一键拆分。</div>
+      <p>导入 ${r.tasks} 项任务、${r.contributions||0} 条贡献、${r.decisions} 条决定、${r.operations} 条操作和 ${r.artifacts} 条文件登记。跳过 ${r.identicalFiles} 条相同文件。</p>
+      ${r.renamed.length?`<details><summary>自动调整 ${r.renamed.length} 个重复编号</summary>${r.renamed.map(x=>`<p>${esc(x.from)} → ${esc(x.to)}</p>`).join('')}</details>`:''}
+      ${(r.blockers||[]).map(b=>`<p class="warn">${esc(b.message)} ${esc(b.ids?.join('、')||'')}</p>`).join('')}
+      ${r.conflicts.length?`<p class="warn">文件版本冲突，请核对后重新预览。</p>${r.conflicts.map(x=>`<p>${esc(x)}</p>`).join('')}`:''}
+      ${blocked?'':field('输入来源编号确认合并 · '+r.sourceId,'<input id="merge-confirm" autocomplete="off">')}`,
+      button('取消','close-editor','','quiet')+(blocked?'':button('合并并归档来源','merge-commit','','primary')),
+      {mode:'merge',target,sourceKey,preview:r});
+  }
+  async function commitMerge() {
+    if (busy || readOnly) return;
+    const {target,sourceKey,preview:r}=dialogContext;
+    const confirmation=$('#merge-confirm').value.trim();
+    if (confirmation!==r.sourceId) return formError('请输入正确的来源项目编号');
+    setBusy(true);
+    try {
+      await projectRequest({action:'merge',projectKey:target.key,sourceKey,confirmation,expectedRevision:r.expectedRevision,sourceRevision:r.sourceRevision});
+      $('#editor').close();projectUndo=[];await loadProjects({silent:true});toast('已合并并归档来源项目');
+    } catch(e) {formError(e.message);} finally {setBusy(false);}
+  }
+  function askManage(scope,op,items) {
+    if (readOnly || !items.length || busy) return;
+    if (items.length>200) return toast('每次最多整理 200 项，请缩小选择范围。',true);
+    const isProject=scope==='project', purge=op==='purge';
+    const names=items.map(v=>isProject?v.name+' · '+v.projectId:v.id);
+    const code=isProject?items.map(v=>v.projectId).join(' / '):data.projectId;
+    const text=purge?'永久删除不能撤销。任务关联的贡献、决定、操作和文件登记会一起清除。原文件、历史备份和已导出的文件仍保留。':
+      op==='trash'?'可从回收站恢复。任务关联记录会随任务一起收起，原文件保持不变。':
+      op==='restore'?'所选记录将回到当前列表。':op==='undo'?'撤销最近一次整理，恢复到之前的分类。':'记录会移出当前列表，可在对应分类中恢复。';
+    openDialog(isProject?'整理项目':'整理记录',labels[op]+' · '+items.length+' 项',
+      `<div class="note-box">${text}</div><ul class="review-items">${names.map(x=>`<li>${esc(x)}</li>`).join('')}</ul>
+       ${isProject && items.length>1?'<p>各项目独立保存。未成功的项目会单独列出。</p>':''}
+       ${purge?field('输入项目编号确认 · '+code,'<input id="purge-code" autocomplete="off">'):''}`,
+      button('取消','close-editor','','quiet')+button('确认'+labels[op],'manage-confirm','','primary '+(purge?'danger':'')),
+      {mode:'manage',scope,op,items,code});
+  }
+  async function applyManage() {
+    if (busy || readOnly) return;
+    const {scope,op,items,code,key,revision}=dialogContext;
+    if (op==='purge' && $('#purge-code').value.trim()!==code) return formError('项目编号不一致，请核对');
+    if (scope==='record') {
+      return performChange({action:'manage-items',operation:op,items,expectedRevision:revision,confirmation:op==='purge'?code:undefined},
+        {key,onSuccess(reply){recordUndo=reply.result.undo && {items:reply.result.undo,revision:reply.state.revision};}});
+    }
+    setBusy(true);
+    const undo=[],errors=[];
+    try {
+      for (const p of items) {
+        try {
+          const {result}=await projectRequest({action:'manage-project',projectKey:p.key,operation:op,
+            expectedRevision:p.revision,previous:p.previous,confirmation:op==='purge'?p.projectId:undefined});
+          if (result.undo) undo.push({...p,revision:result.revision,previous:result.undo[0].previous});
+        } catch(e) {errors.push(p.name+' · '+e.message);}
+      }
+      projectUndo=op==='undo'?[]:undo;
+      $('#editor').close();
+      await loadProjects({silent:true});
+      if (errors.length>0) openDialog('项目整理','已处理 '+(items.length-errors.length)+' 项，以下项目未更改',
+        errors.map(e=>`<p class="note-box">${esc(e)}</p>`).join(''),button('知道了','close-editor','','primary'));
+      else toast('已'+labels[op]+' '+items.length+' 个项目');
+    } finally { setBusy(false); }
+  }
+  function records() {
+    const active={
+      contribution:()=>(data.contributions||[]).map(c=>({id:c.contributionId,title:c.title})),
+      task:()=>data.tasks.map(t=>({id:t.taskId,title:t.goal})),
+      decision:()=>publicDecisions().map(d=>({id:d.decisionId,title:d.subject})),
+      artifact:()=>data.artifacts.map(a=>({id:a.path,title:a.summary || a.path})),
+      operation:()=>data.operations.map(o=>({id:o.operationId,title:o.tool+' · '+o.target,started:o.status==='started'}))
+    };
+    return [...active[recordKind]().map(i=>({...i,kind:recordKind,visibility:'active'})), ...(data.inactive||[]).filter(i=>i.kind===recordKind)];
+  }
+  function organizePage() {
+    return heading('PROJECT / 09','整理与回收','对当前项目中的记录进行整理。任务与关联记录一同收起，恢复任务后可继续管理。')+
+      `<section class="panel work-panel">
+        <div class="record-tools"><select id="record-kind" aria-label="记录类型">${Object.entries(kinds).map(([k,label])=>`<option value="${k}"${selected(recordKind,k)}>${label}</option>`).join('')}</select>
+        <input id="record-search" type="search" aria-label="筛选记录" value="${esc(recordSearch)}" placeholder="搜索编号、名称或路径"></div>
+        ${shelfTabs('record',recordShelf,records())}
+        ${editable()?`<div class="organize-bar">${bulkActions('record',recordShelf,recordUndo?.revision===data.revision)}</div>`:''}
+        <div id="record-list"></div></section>`;
+  }
+  function renderRecords() {
+    const rows=records().filter(i=>i.visibility===recordShelf && (i.title+' '+i.id).toLowerCase().includes(recordSearch.trim().toLowerCase()));
+    $('#record-list').innerHTML=rows.length?rows.map(i=>`<label class="review-row">
+      ${editable()&&!i.started?`<input type="checkbox" data-record-select="${esc(i.id)}" aria-label="选择 ${esc(i.id)}">`:''}
+      <span><strong>${esc(short(i.title,180))}</strong><small>${esc(i.id)}</small></span>
+      ${i.started?(editable()?`<button type="button" class="text-link" data-action="abandon-operation" ${extra(i.id)}>核对进行中操作 ↗</button>`:'进行中'):''}
+      ${i.kind==='task'&&recordShelf==='active'?`<button type="button" class="text-link" data-action="edit-task" ${extra(i.id)}>查看 ↗</button>`:''}
+      </label>`).join(''):emptyState('没有符合条件的记录','切换记录类型或分类，也可以清空搜索。');
+    syncSelection('record');
+  }
+  const threadTitle=t=>t.conversationTitle || '对话 '+t.conversationId.slice(0,12);
+  const optionsHtml=(list,selectedId)=>list.map(([key,name])=>`<option value="${esc(key)}"${selected(selectedId,key)}>${esc(name)}</option>`).join('');
+  const threadOptions=selectedId=>optionsHtml((data.conversations||[]).map(t=>[t.conversationId,threadTitle(t)+' · '+(t.count??t.items.length)+' 条']),selectedId);
+  function libraryPanel() {
+    const items=data.contributions||[],threads=data.conversations||[];
+    return `<section class="panel work-panel library-preview"><div class="section-header"><h2>对话与资料</h2>
+      ${button('查看全部 ↗','goto-library','','compact quiet')}</div>
+      <p class="muted">${threads.length} 个对话 · ${data.contributionCount??items.length} 条贡献 · ${data.artifactCount??data.artifacts?.length??0} 份文件登记</p>
+      ${items.slice(0,3).map(c=>`<button class="fact" type="button" data-action="edit-contribution" ${extra(c.contributionId)}>
+        <span class="fact-label">${esc(categories[c.category])}</span><span>${esc(c.title)}</span></button>`).join('')||
+        `<p class="muted">${(data.artifactCount||data.artifacts?.length)?'已有文件可在资料页检索。':'记录这次讨论的认识、成果和待解问题，附上原文位置。'}</p>`}
+    </section>`;
+  }
+  function libraryPage() {
+    return heading('LIBRARY / 04','对话与资料','按对话查看参与过的工作，或直接搜索标题、摘要、任务编号和原文位置。',
+      editable()?button('＋ 记录贡献','new-contribution','','primary'):'')+
+      `<section class="panel work-panel">
+      <div class="library-tools">
+        <select id="library-thread" aria-label="选择对话"><option value="">全部对话与手动登记</option>${threadOptions(threadId)}</select>
+        <select id="library-kind" aria-label="资料类型"><option value="">所有类型</option>
+          ${optionsHtml(Object.entries({...categories,artifact:'文件登记',decision:'讨论与决定',task:'任务',operation:'操作记录',project:'项目资料'}),libraryKind)}</select>
+        <input id="library-search" aria-label="搜索资料" type="search" placeholder="搜索内容或原文位置" value="${esc(libraryQuery)}">
+      </div><div id="library-list"></div></section>`;
+  }
+  function refLink(ref) {
+    const web=/^https?:\/\//i.test(ref);
+    return `<div class="library-ref">${web?`<a href="${esc(ref)}" rel="noopener noreferrer" target="_blank">${esc(ref)} ↗</a>`:`<code>${esc(ref)}</code>`}
+      ${button('复制','copy-ref',extra(ref),'text-button compact')}</div>`;
+  }
+  function renderLibrary() {
+    const q=libraryQuery.trim().toLowerCase(),list=[],links=new Map();
+    for (const t of data.conversations||[]) {
+      if (threadId && t.conversationId!==threadId) continue;
+      for (const i of t.items) {
+        const key=i.kind+'|'+i.id;
+        if(!links.has(key))links.set(key,[]);
+        links.get(key).push(threadTitle(t));
+      }
+    }
+    function add(kind,id,title,body,date,action='',refs=[],category=kind,taskId='',decisionId='') {
+      const threads=links.get(kind+'|'+id)||[];
+      if (threadId && !threads.length || libraryKind && libraryKind!==category) return;
+      if (q && ![title,body,id,taskId,decisionId,...refs,...threads].some(v=>String(v||'').toLowerCase().includes(q))) return;
+      list.push({kind,id,title,body,date,action,refs,category,taskId,decisionId,threads});
+    }
+    for(const c of data.contributions||[])add('contribution',c.contributionId,c.title,c.summary,c.updatedAt,'edit-contribution',c.refs,c.category,c.taskId,c.decisionId);
+    for(const a of data.artifacts||[])add('artifact',a.path,a.path.split(/[\\/]/).at(-1),a.summary,a.observed_at,'',[a.path],'artifact',a.task_id);
+    for(const d of publicDecisions())add('decision',d.decisionId,d.subject,(names[d.status]||d.status)+' · '+d.decision,d.updatedAt,'edit-decision',[],'decision',d.taskId);
+    for(const t of data.tasks)add('task',t.taskId,t.goal,t.taskId+' · '+names[t.flow||t.status],t.updatedAt,'edit-task');
+    if (threadId||q||libraryKind==='operation')for(const o of data.operations)
+      add('operation',o.operationId,o.target,o.tool+' · '+o.status,o.createdAt,'',[],'operation',o.taskId);
+    if(links.has('project|D-PROJECT-SETTINGS'))add('project','D-PROJECT-SETTINGS','项目资料与交接',settings().handoff?.current || projectGoal(),settings().handoff?.at || data.updatedAt,'goto-settings');
+    list.sort((a,b)=>String(b.date).localeCompare(String(a.date)));
+    const selectedThread=(data.conversations||[]).find(t=>t.conversationId===threadId);
+    $('#library-list').innerHTML=`<div class="library-summary">${esc(selectedThread?threadTitle(selectedThread)+' · '+time(selectedThread.updatedAt):'项目资料')} · ${list.length} 条</div>`+
+      (list.slice(0,libraryLimit).map(i=>`<article class="library-entry">
+        <div class="section-header"><span class="eyebrow">${esc(categories[i.category]||kinds[i.kind]||'项目')} · ${esc(time(i.date))}</span>
+        ${i.action?button('查看 ↗',i.action,extra(i.id),'compact quiet'):''}</div>
+        <h3>${esc(i.title)}</h3><p>${esc(i.action?short(i.body,360):i.body)}</p>
+        ${i.refs.map(refLink).join('')}
+        <div class="library-byline">${i.taskId&&data.tasks.some(t=>t.taskId===i.taskId)?button(esc(i.taskId),'edit-task',extra(i.taskId),'compact quiet'):''}
+        ${i.decisionId&&publicDecisions().some(d=>d.decisionId===i.decisionId)?button('关联决定 ↗','edit-decision',extra(i.decisionId),'compact quiet'):''}
+        ${i.threads.length?`<small>参与对话 · ${esc(i.threads.join('、'))}</small>`:''}</div></article>`).join('')||
+        emptyState('还没有匹配的资料','你可以调整筛选条件，或先记录一份资料。'))+
+      (list.length>libraryLimit?button('继续查看','more-library','','compact quiet'):'');
+  }
+  function editContribution(id) {
+    const item=id?(data.contributions||[]).find(c=>c.contributionId===id):null;
+    if(id&&!item)return toast('此条贡献已变更，请刷新',true);
+    const locked=disabled();
+    const body=field('类型',`<select id="contrib-category"${locked}>${optionsHtml(Object.entries(categories),item?.category||'finding')}</select>`)+
+      field('标题',`<input id="contrib-title" maxlength="200" value="${esc(item?.title)}"${locked}>`)+
+      field('摘要',`<textarea id="contrib-summary" maxlength="6000" placeholder="留下重要认识、依据或尚未解决的问题"${locked}>${esc(item?.summary)}</textarea>`)+
+      field('原文位置（选填）',`<textarea id="contrib-refs" placeholder="每行一个工作区路径或网址"${locked}>${esc(item?.refs.join('\n'))}</textarea>`,'只保存引用，原文仍在原处。')+
+      (item?.refs.map(refLink).join('')||'')+
+      field('来源对话（选填）',`<select id="contrib-thread"${locked}><option value="">手动登记</option>${threadOptions(item?item.conversationId:threadId)}</select>`)+
+      field('关联任务（选填）',`<select id="contrib-task"${item?' disabled':locked}><option value="">项目级贡献</option>${optionsHtml(data.tasks.map(t=>[t.taskId,t.taskId+' · '+short(t.goal,60)]),item?.taskId)}</select>`)+
+      field('关联决定（选填）',`<select id="contrib-decision"${locked}><option value="">无关联决定</option>${optionsHtml(publicDecisions().map(d=>[d.decisionId,(d.taskId?d.taskId+' · ':'')+short(d.subject,60)]),item?.decisionId)}</select>`,'可关联项目级决定或同一任务下的决定。');
+    openDialog('对话与资料',item?'查看贡献':'记录贡献',body,
+      (item&&editable()?button('移入回收站','trash-contribution','','quiet'):'')+button('关闭','close-editor','','quiet')+
+      (editable()?button('保存贡献','save-contribution','','primary'):''),{mode:'contribution',item,revision:data.revision});
+  }
+  function saveContribution() {
+    const title=$('#contrib-title').value.trim(),summary=$('#contrib-summary').value.trim();
+    if(!title||!summary)return formError('请填写标题和摘要。');
+    return performChange({action:'save-contribution',expectedRevision:dialogContext.revision,contributionId:dialogContext.item?.contributionId,
+      category:$('#contrib-category').value,title,summary,refs:lines($('#contrib-refs').value),
+      taskId:$('#contrib-task').value||null,decisionId:$('#contrib-decision').value||null,conversationId:$('#contrib-thread').value||null});
+  }
+  function handoffPanel() {
+    const h=settings().handoff||{};
+    const body=Object.entries(handoffLabels).filter(([k])=>h[k]).map(([k,label])=>`<dt>${label}</dt><dd>${esc(h[k])}</dd>`).join('');
+    return `<section class="panel work-panel"><div class="section-header"><h2>工作交接</h2>
+      ${editable()?button('更新交接','edit-handoff','','compact quiet'):''}</div>
+      ${body?`<dl class="handoff">${body}</dl><small>${esc(h.by)} · ${esc(time(h.at))}</small>`:'<p class="muted">记录成果、风险与下一步，让接手的人快速了解近况。</p>'}</section>`;
+  }
+  function editHandoff() {
+    const h=settings().handoff||{};
+    openDialog('跨对话共享','更新交接',Object.entries(handoffLabels).map(([k,label])=>
+      field(label,`<textarea id="handoff-${k}" maxlength="2000">${esc(h[k]||'')}</textarea>`)).join(''),
+      button('取消','close-editor','','quiet')+button('保存交接','save-handoff','','primary'),{mode:'handoff'});
+  }
+  function taskOverview(tasks) {
+    const sorted=tasks.slice().sort((a,b)=>Number(b.taskId===data.overview?.progress?.nextTaskId)-Number(a.taskId===data.overview?.progress?.nextTaskId)
+      || Number(a.status==='completed')-Number(b.status==='completed') || b.priority-a.priority);
+    if (!tasks.length) return (data.tasks||[]).length?`<section class="panel work-panel">当前只有辅助任务。${button('查看辅助任务','see-admin','','text-button')}</section>`:'';
+    return `<section class="panel work-panel"><div class="section-header"><h2>任务总览</h2>
+      <button type="button" class="text-link" data-action="goto-tasks">全部 ${tasks.length} 项 ↗</button></div>
+      ${sorted.slice(0,6).map(t=>`<button type="button" class="review-row" data-action="edit-task" ${extra(t.taskId)}>
+        <span><strong>${t.milestone?'◆ ':''}${esc(short(t.goal,96))}</strong><small>${esc(t.taskId)} · ${esc(phaseName(t))} · P${t.priority||3}</small></span>
+        ${pill(t.flow||t.status)}</button>`).join('')}</section>`;
+  }
+  function checksPage() {
+    const issues=data.issues||[],project=projects.find(p=>p.key===currentKey());
+    const similar=projects.filter(p=>project?.similar?.includes(p.key));
+    const linked=data.tasks.filter(t=>t.milestone || t.dependsOn?.length);
+    const line=(t)=>`<button type="button" class="review-row" data-action="edit-task" ${extra(t.taskId)}>
+      <span><strong>${t.milestone?'◆ ':''}${esc(t.goal)}</strong>
+      <small>${esc(t.taskId)} · ${t.dependsOn?.length?'前置 '+esc(t.dependsOn.join('、')):'无前置任务'}</small>
+      ${t.unmet?.length?`<small class="warn">等待 ${esc(t.unmet.join('、'))}</small>`:''}</span>${pill(t.flow||t.status)}</button>`;
+    return heading('PROJECT / 07','项目检查','按登记信息检查缺漏、阻塞与交付后的文件变化。提醒不会自动更改进度。',button('整理与回收','open-organize','','quiet'))+
+      `<section class="panel work-panel"><div class="section-header"><h2>待核对 · ${issues.length}</h2>${button('项目设置','goto-settings','','compact quiet')}</div>
+      ${issues.map(i=>`<button type="button" class="review-row" data-action="${i.taskId?'edit-task':'goto-settings'}" ${extra(i.taskId)}>
+      <span><strong>${esc(i.message)}</strong><small>${esc(i.taskId||'项目资料')}</small></span><span>查看 ↗</span></button>`).join('')||'<p>目前没有发现缺漏。</p>'}
+      ${similar.length?`<h3>疑似重名 · 请在首页核对</h3>${similar.map(p=>`<p>${esc(p.name)} · ${esc(p.workspaceRoot)}</p>`).join('')}`:''}</section>
+      <section class="panel work-panel"><div class="section-header"><h2>里程碑与依赖</h2><span>◆ 里程碑</span></div>
+      ${linked.map(line).join('')||'<p>可在任务详情中指定前置任务或勾选里程碑。</p>'}</section>`;
+  }
+
   function homeProjectCard(project, index) {
     const total = Number(project.taskCount) || 0;
     const done = Number(project.completedCount) || 0;
-    const percent = total ? Math.max(0, Math.min(100, Math.round(done / total * 100))) : 0;
+    const percent = project.percent ?? (total ? Math.round(done/total*100) : 0);
+    const showPercent = total>0 && project.progressMode!=='hidden';
     const missing = Boolean(project.missing);
     const unavailable = Boolean(project.sourceUnavailable);
     const isLast = project.key === lastProjectKey;
     return `<article class="home-project-card${missing ? ' is-missing' : ''}" data-project="${esc(project.key)}">
       <div class="home-card-top">
-        <span class="home-card-index">${String(index + 1).padStart(2, '0')}</span>
+        ${readOnly || (missing && !project.hasDatabase) || unavailable ? `<span class="home-card-index">${String(index+1).padStart(2,'0')}</span>` :
+          `<label class="choice-box" title="选择项目"><input type="checkbox" data-project-select="${esc(project.key)}" aria-label="选择项目 ${esc(project.name)}"></label>`}
         <div class="home-card-title">
           <span class="eyebrow">${isLast ? '上次打开 / LAST' : 'SHARED PROJECT'}</span>
           <h3>${esc(project.name || '未命名项目')}</h3>
         </div>
         ${missing ? '<span class="pill gray">文件夹不可用</span>' : isLast ? '<span class="pill">上次打开</span>' : ''}
       </div>
-      <p class="home-card-desc">${esc(project.description || (readOnly?'暂无项目简介。':'暂无项目简介，打开后可以补充目标与说明。'))}</p>
+      <p class="home-card-desc">${esc(project.description || (readOnly?'暂无项目简介。':'可以从一份资料、一次讨论或一项任务开始。'))}</p>
       <div class="home-path" title="${esc(project.workspaceRoot || '')}">${esc(project.workspaceRoot || '路径未知')}</div>
-      <div class="source-row">${sourceBadge(project)}${unavailable ? '<span class="source-warning">来源暂未连接 · 上次记录</span>' : ''}</div>
+      <div class="source-row">${sourceBadge(project)}${project.similar?.length?'<span class="flag">疑似重名</span>':''}${project.blocked?`<span class="flag">${project.blocked} 项受阻</span>`:''}${project.review?`<span class="flag">${project.review} 项待验收</span>`:''}${unavailable ? '<span class="source-warning">来源暂未连接 · 上次记录</span>' : ''}</div>
       <div class="home-card-stats">
         <span><b>${total}</b> 项任务</span>
         <span><b>${done}</b> 项完成</span>
-        <span>${total ? `${percent}%` : '尚未开始'}</span>
+        <span>${showPercent ? total ? `${percent}%` : '探索中' : total?'不显示比例':'探索中'}</span>
       </div>
-      <div class="home-progress" aria-hidden="true"><span style="width:${percent}%"></span></div>
+      <div class="home-progress" ${showPercent?'':'hidden'} aria-hidden="true"><span style="width:${percent}%"></span></div>
       <div class="home-card-actions">
-        ${missing ? '<span class="compact-note">请恢复原文件夹后再打开</span>' : button('打开项目', 'switch-project', `data-id="${esc(project.key)}"${unavailable ? ' disabled' : ''}`, 'primary compact')}
+        ${readOnly||(missing&&!project.hasDatabase)||unavailable?'':button('整理','project-menu',extra(project.key),'quiet compact')}
+        ${missing&&!project.hasDatabase ? '<span class="compact-note">请恢复记录库后再打开</span>' : button(missing?'只读查看':'打开项目', 'switch-project', `data-id="${esc(project.key)}"${unavailable ? ' disabled' : ''}`, 'primary compact')}
         ${missing ? '' : button('打开文件夹', 'open-folder-home', `data-id="${esc(project.key)}"${unavailable ? ' disabled' : ''}`, 'quiet compact')}
       </div>
     </article>`;
@@ -273,8 +573,10 @@
   function renderHome() {
     syncChrome();
     const allProjects = Array.isArray(projects) ? projects : [];
-    const visibleProjects = allProjects.filter(p => homeSourceFilter === 'all' || sourceKind(p) === homeSourceFilter);
-    const last = allProjects.find(project => project.key === lastProjectKey) || null;
+    const shelfProjects=allProjects.filter(p=>visibility(p)===homeShelf);
+    const visibleProjects = shelfProjects.filter(p => homeSourceFilter === 'all' || sourceKind(p) === homeSourceFilter)
+      .sort((a,b)=>(b.updatedAt||'').localeCompare(a.updatedAt||''));
+    const last = allProjects.find(project => project.key === lastProjectKey && visibility(project)==='active') || null;
     const environment = homeEnvironment;
     const storageRoots = environment?.storageRoots || [];
     const primaryStorageRoot = storageRoots[0] || environment?.dataDirectory || '';
@@ -296,7 +598,7 @@
     } else if (!allProjects.length) {
       cardArea = `<div class="home-empty"><span class="home-empty-mark">＋</span><h3>共享状态里还没有项目</h3><p>${emptyCount ? `已扫描到 ${emptyCount} 个工作区尚未建立项目。` : ''}打开项目文件夹读取已有项目，或在空文件夹里新建一个项目。</p><div class="empty-actions">${button('打开项目文件夹', 'open-existing-folder', '', 'primary')}${button('新建项目', 'new-project', '', 'quiet')}</div></div>`;
     } else {
-      cardArea = visibleProjects.length ? `<div class="home-project-grid">${visibleProjects.map(homeProjectCard).join('')}</div>` : emptyState('这个来源还没有项目','可切换“全部”查看其它来源，或打开对应的项目文件夹。');
+      cardArea = visibleProjects.length ? `<div class="home-project-grid">${visibleProjects.map(homeProjectCard).join('')}</div>` : emptyState('这里没有项目','切换项目分类或来源查看其他项目。');
     }
     const pendingWorkspaces = allProjects.length && emptyCount
       ? `<div class="home-pending-note"><span aria-hidden="true"></span><p>另有 ${emptyCount} 个工作区尚未建立项目，因此不会显示为空项目。</p></div>`
@@ -306,15 +608,15 @@
       <section class="home-hero">
         <div class="home-hero-copy">
           <div class="eyebrow">GLOBAL WORKBENCH / 本机全域</div>
-          <h1>所有项目，<br>集中在这里。</h1>
-          <p>自动列出共享状态中已经建立的全部项目。任务、讨论、约定和历史沿用各项目原有的共享状态记录。</p>
+          <h1>项目工作台</h1>
+          <p>查看各工作区的项目进度、交接与待验收任务。</p>
           <div class="home-actions">
             ${button('打开项目文件夹', 'open-existing-folder', '', 'primary')}
             ${button('新建项目', 'new-project', '', 'quiet')}
             ${button('输入文件夹路径', 'enter-folder-path', '', 'text-button')}
             ${last && !last.missing && !last.sourceUnavailable ? button('继续上次项目', 'switch-project', `data-id="${esc(last.key)}"`, 'text-button') : ''}
           </div>
-          <div class="home-footnote"><span>共享状态自动汇总</span><span>项目数据留在本机</span><span>每次修改保留历史</span></div>
+          <div class="home-footnote"><span>共享状态自动汇总</span><span>项目数据留在本机</span><span>可从回收站恢复</span></div>
         </div>
         <div class="home-orbit" aria-hidden="true">
           <span class="orbit-ring ring-one"></span>
@@ -330,11 +632,13 @@
       ${warningPanel}
       <section class="home-recent">
         <div class="section-header home-section-head">
-          <div><div class="eyebrow">ALL PROJECTS / 全域项目</div><h2>全部项目</h2><p class="home-section-copy">自动列出共享状态中已经建立的项目，访问先后不影响是否显示。</p></div>
+          <div><div class="eyebrow">ALL PROJECTS / 全域项目</div><h2>${shelves[homeShelf]}项目</h2><p class="home-section-copy">${readOnly?'选择项目查看进度和交接。':'勾选项目可批量整理。移入回收站会保留工作文件。'}</p></div>
           <span>显示 ${visibleProjects.length} / 共 ${allProjects.length} 个项目</span>
         </div>
-        <div class="source-filters" role="group" aria-label="项目来源筛选">${[['all','全部'],['windows','Windows'],['wsl','WSL']].map(([kind,label])=>button(`${label} <small>${kind==='all'?allProjects.length:allProjects.filter(p=>sourceKind(p)===kind).length}</small>`, 'filter-source', `data-id="${kind}" aria-pressed="${homeSourceFilter===kind}"`, homeSourceFilter===kind?'primary compact':'quiet compact')).join('')}</div>
-        ${pendingWorkspaces}
+        ${shelfTabs('project',homeShelf,allProjects)}
+        <div class="source-filters" role="group" aria-label="项目来源筛选">${[['all','全部'],['windows','Windows'],['wsl','WSL']].map(([kind,label])=>button(`${label} <small>${kind==='all'?shelfProjects.length:shelfProjects.filter(p=>sourceKind(p)===kind).length}</small>`, 'filter-source', `data-id="${kind}" aria-pressed="${homeSourceFilter===kind}"`, homeSourceFilter===kind?'primary compact':'quiet compact')).join('')}</div>
+        ${!readOnly?`<div class="organize-bar" id="project-bar">${bulkActions('project',homeShelf,projectUndo.length>0)}</div>`:''}
+        ${homeShelf==='active'?pendingWorkspaces:''}
         ${cardArea}
       </section>
       <section class="home-environment">
@@ -361,7 +665,7 @@
     </div>`;
   }
 
-  async function loadProjects(options = {}) {
+  async function loadProjects(options = {silent:false}) {
     const silent = Boolean(options.silent);
     if (!silent) {
       homeLoading = true;
@@ -381,7 +685,7 @@
       live = false;
     } finally {
       homeLoading = false;
-      if (home) renderHome();
+      if (home) {renderHome();syncSelection('project');}
       connection();
     }
   }
@@ -399,12 +703,15 @@
     if (fresh && options.resetView) view = 'overview';
     if (!VIEWS.includes(view)) view = 'overview';
     if (fresh) {
+      threadId='';libraryQuery='';libraryKind='';libraryLimit=30;
+      recordUndo=null; recordShelf='active';recordKind='task';recordSearch='';taskFlow='all';
       taskSearch = '';
       phaseFilter = '';
+      homeShelf="active";
       showAdmin = false;
       decisionFilter = 'all';
       taskLayout = 'list';
-      historyRevision = null;
+      historyRevision = null;historyOffset=0;decisionLimit=30;
       rulesDirty = false;
       settingsDirty = false;
       settingsDraft = null;
@@ -416,6 +723,7 @@
     }
     updateUrl();
     render();
+    if (fresh) window.scrollTo({top:0,behavior:'instant'});
   }
 
   function currentDialogSnapshot() {
@@ -456,6 +764,7 @@
     historyRevision = null;
     updateUrl();
     renderHome();
+    window.scrollTo({top:0,behavior:'instant'});
     loadProjects({ silent: Boolean(projects.length) });
   }
 
@@ -547,10 +856,10 @@
 
   function showProjectChoice(reply, workspaceRoot, intent) {
     const choices = Array.isArray(reply.projects) ? reply.projects : [];
-    openDialog('选择项目 / PROJECT', '这个文件夹里有多个项目', `
-      <div class="note-box">请选择要打开的项目。工作台只读取你选中的这一项。</div>
+    openDialog('选择项目 / PROJECT', '请选择要打开的项目', `
+      <div class="note-box">工作台只打开你选中的项目。已收起的项目可以在首页恢复。</div>
       <div class="path-inline" title="${esc(workspaceRoot)}">${esc(workspaceRoot)}</div>
-      <div class="choice-list">${choices.map((item, index) => `<button class="choice-row" type="button" data-action="choose-project" data-id="${index}"><span><strong>${esc(item.name || '未命名项目')}</strong><small>${esc(item.projectId || '')}</small></span><span aria-hidden="true">↗</span></button>`).join('')}</div>
+      <div class="choice-list">${choices.map((item, index) => `<button class="choice-row" type="button" data-action="choose-project" data-id="${index}"><span><strong>${esc(item.name || '未命名项目')}</strong><small>${esc(item.projectId || '')} · ${({active:'活跃',hidden:'已隐藏',trashed:'回收站',archived:'已归档'})[item.visibility] || '活跃'}</small></span><span aria-hidden="true">↗</span></button>`).join('')}</div>
       ${intent === 'new' ? '<p class="compact-note">这是已有项目。新建项目不能覆盖它；请改用其他空文件夹。</p>' : ''}
     `, button('换个文件夹', 'pick-other', '', 'quiet push-left') + button('取消', 'close-editor', '', 'quiet'), { mode: 'project-choice', workspaceRoot, choices, intent });
   }
@@ -561,6 +870,8 @@
       <div class="note-box">这里还没有项目。项目名称可以与文件夹名称不同；之后仍可在“项目设置”中修改。</div>
       <div class="path-inline" title="${esc(workspaceRoot)}">${esc(workspaceRoot)}</div>
       ${field('项目名称', `<input id="new-project-name" value="${esc(suggestedName || fallback)}" autocomplete="off">`, '会显示在项目首页与侧栏。')}
+      ${field('项目编号',`<input id="new-project-id" value="${esc(fallback)}" maxlength="150">`,'插件按编号定位项目。已永久清除的编号请勿重复使用。')}
+      ${field('项目简介（选填）','<input id="new-project-description" placeholder="项目范围与交付物">')}
       ${field('项目目标（选填）', `<textarea id="new-project-goal" placeholder="这个项目最终要解决什么？"></textarea>`, '目标可以稍后在项目设置中补充。')}
       <p class="compact-note">${intent === 'new' ? '确认后会建立独立项目记录，并在项目目录生成可读导出。' : '如果只是打开已有项目，请重新选择对应文件夹。'}</p>
     `, button('换个文件夹', 'pick-other', '', 'quiet push-left') + button('取消', 'close-editor', '', 'quiet') + button('创建项目', 'create-project', '', 'primary'), { mode: 'create-project', workspaceRoot, intent });
@@ -608,7 +919,7 @@
     }
     setBusy(true);
     try {
-      const reply = await projectRequest({ action: 'create', workspaceRoot: context.workspaceRoot, name, goal });
+      const reply = await projectRequest({ action: 'create', workspaceRoot: context.workspaceRoot, name, goal,projectId:$('#new-project-id').value.trim(),description:$('#new-project-description').value.trim() });
       if (!reply?.ok || !reply.state) throw new Error(reply?.error || '新建项目失败');
       receiveState(reply.state, reply.projectKey, { fresh: true, resetView: true });
       toast(`已新建并打开「${projectName()}」`);
@@ -625,6 +936,7 @@
     $('#editor-kicker').textContent = kicker;
     $('#editor-title').textContent = name;
     $('#editor-body').innerHTML = body;
+    $('#editor-body').scrollTop=0;
     $('#editor-actions').innerHTML = actions;
     $('#editor-error').hidden = true;
     $('#editor-error').textContent = '';
@@ -675,6 +987,8 @@
 
   function summary(event) {
     const payload = event?.payload || {};
+    if (event.type.startsWith('contribution_')) return payload.title || '更新了资料';
+    if (event.type==='project_configured') return '更新了项目资料和协作设置';
     if (event.type === 'task_created') return payload.goal || '新增了一项任务';
     if (event.type === 'task_updated') return (payload.reason ? payload.reason + ' · ' : '') + (payload.after?.goal || '调整了任务说明与完成条件');
     if (event.type === 'task_reopened' || event.type === 'task_released') return payload.reason || '任务回到待办';
@@ -692,18 +1006,22 @@
   function overview() {
     const tasks = implementation();
     const done = tasks.filter(task => task.status === 'completed').length;
-    const percent = tasks.length ? Math.round(done / tasks.length * 100) : 0;
+    const stats=data.overview?.progress || {};
+    const hidden=stats.mode==='hidden'||!tasks.length;
+    const percent = stats.percent ?? (tasks.length ? Math.round(done/tasks.length*100):0);
     const counts = {
-      pending: tasks.filter(task => task.status === 'pending').length,
-      running: tasks.filter(task => task.status === 'running').length,
+      pending: tasks.filter(task => (task.flow||task.status) === 'pending').length,
+      running: tasks.filter(task => (task.flow||task.status) === 'running').length,
       completed: done
     };
-    const phaseList = phases();
-    const currentPhase = phaseList.find(item => {
+    const unassigned=tasks.filter(t=>!phaseOf(t));
+    const phaseList = [...phases(),...(unassigned.length?[{id:'__unassigned',name:'未分阶段',text:'可直接打开任务指定阶段。',tasks:unassigned.map(t=>t.taskId)}]:[])];
+    const currentPhase = phases().find(item => {
       const list = tasks.filter(task => Array.isArray(item.tasks) && item.tasks.includes(task.taskId));
       return list.some(task => task.status !== 'completed');
     }) || null;
-    const nextTask = tasks.find(task => task.status === 'running') || tasks.find(task => task.status === 'pending') || null;
+    const nextTask = data.overview ? tasks.find(t=>t.taskId===stats.nextTaskId) :
+      tasks.find(task=>task.status==='running') || tasks.find(task=>task.status==='pending');
     const publicList = publicDecisions();
     const proposed = publicList.filter(item => item.status === 'proposed');
     const accepted = publicList.filter(item => item.status === 'accepted');
@@ -711,17 +1029,17 @@
     const description = projectDescription();
     const recent = (data.events || []).slice(0, 4);
 
-    const phaseSection = phaseList.length ? `<section class="overview-phases">
-      <div class="section-header"><h2>项目阶段</h2><span>${phaseList.length} 个阶段 · 点击查看关联任务</span></div>
+    const phaseSection = phases().length ? `<section class="overview-phases">
+      <div class="section-header"><h2>项目阶段</h2><span>${phases().length} 个阶段 · 点击查看任务</span></div>
       <div class="phase-grid">${phaseList.map((item, index) => {
         const list = tasks.filter(task => Array.isArray(item.tasks) && item.tasks.includes(task.taskId));
         const count = list.filter(task => task.status === 'completed').length;
-        const phasePercent = list.length ? Math.round(count / list.length * 100) : 0;
+        const phasePercent = stats.phases?.find(s=>s.id===(item.id==='__unassigned'?null:item.id))?.percent ?? (list.length ? Math.round(count/list.length*100):0);
         return `<button class="phase-card${item === currentPhase ? ' current' : ''}" type="button" data-action="phase" data-id="${esc(item.id)}">
-          <div class="number">${esc(item.id || String(index + 1).padStart(2, '0'))}${item === currentPhase ? '<b>当前推进</b>' : ''}</div>
+          <div class="number">${item.id==='__unassigned'?'待整理':esc(item.id || String(index + 1).padStart(2, '0'))}${item === currentPhase ? '<b>当前推进</b>' : ''}</div>
           <h3>${esc(item.name || '未命名阶段')}</h3>
           <p>${esc(item.text || '没有填写阶段说明。')}</p>
-          <div class="phase-track"><span style="width:${phasePercent}%"></span></div>
+          <div class="phase-track" ${hidden?'hidden':''}><span style="width:${phasePercent}%"></span></div>
           <div class="bottom"><span>${list.length ? `${count} / ${list.length} 项完成` : '未关联任务'}</span><span aria-hidden="true">↗</span></div>
         </button>`;
       }).join('')}</div>
@@ -733,33 +1051,38 @@
     return heading('PROJECT / 01', '项目总览', description || '从真实目标、任务与讨论进入当前项目。所有数字均由本机共享状态计算。', button('查看全部任务 ↗', 'goto-tasks', '', 'quiet')) + `
     <div class="hero">
       <section class="project-card">
-        <div class="project-top"><span class="eyebrow">PROJECT OBJECTIVE / 项目目标</span>${currentPhase ? pill('running', currentPhase.name) : ''}</div>
-        <h2 class="goal-copy">${esc(goal || '尚未填写项目目标')}</h2>
-        <p>${esc(description || (goal ? '项目简介尚未填写，可在项目设置中补充对象、边界与交付说明。' : '目标与简介仍为空。先写下项目要解决的问题，再开始拆分任务。'))}</p>
-        <div class="project-meta"><span>${phaseList.length} 个阶段</span><span>${tasks.length} 项实施任务</span><span>${proposed.length} 项议题待讨论</span></div>
-        ${goal ? '' : `<div class="focus-actions">${button('补充项目目标', 'goto-settings', '', 'compact quiet')}</div>`}
+        <div class="project-top"><span class="eyebrow">${goal?'PROJECT OBJECTIVE / 项目目标':'RECENT / 近期工作'}</span>${currentPhase ? pill('running', currentPhase.name) : ''}</div>
+        <h2 class="goal-copy">${esc(goal || data.overview?.recentWork || data.contributions?.[0]?.title || publicList.at(-1)?.subject || '从一次讨论或一份资料开始')}</h2>
+        <p>${esc(short(settings().description || settings().handoff?.results || data.contributions?.[0]?.summary || (goal?'查看已有资料、决定和下一步。':'随着讨论深入，可以随时补充目标与计划。'),220))}</p>
+        <div class="project-meta"><span>${phases().length} 个阶段</span><span>${tasks.length} 项实施任务</span><span>${proposed.length} 项议题待讨论</span></div>
+        <div class="focus-actions">${button('对话与资料 ↗','goto-library','','compact quiet')}${editable()?button('记录贡献','new-contribution','','compact quiet'):''}</div>
       </section>
-      <section class="progress-card">
-        <div class="progress-top"><span class="eyebrow">实施任务 / PROGRESS</span><span class="progress-percent">${percent}%</span></div>
+      <section class="progress-card${hidden?' count-only':''}">
+        <div class="progress-top"><span class="eyebrow">${stats.mode==='weighted'?'加权进度':hidden?'任务数量':'实施任务'} / PROGRESS</span><span class="progress-percent">${hidden?'':percent+'%'}</span></div>
         <div class="progress-main">
           <div class="progress-ring" style="--pct:${percent}"><div><strong>${done}</strong><small> / ${tasks.length}</small><span>已完成</span></div></div>
           <div class="progress-breakdown"><span><i></i>待办<b>${counts.pending}</b></span><span><i></i>进行中<b>${counts.running}</b></span><span><i></i>已完成<b>${counts.completed}</b></span></div>
         </div>
+        <div class="flow-counts"><span>受阻 ${stats.blocked||0}</span><span>待验收 ${stats.review||0}</span><span>里程碑 ${stats.milestones?.length||0}</span></div>
         ${tasks.length ? '' : `<div class="progress-empty">还没有实施任务。${button('新增第一项任务', 'new-task', disabled(), 'compact text-button')}</div>`}
       </section>
     </div>
     <div class="overview-layout">
       <div>
-        ${phaseSection}
+        ${libraryPanel()}
+        ${tasks.length?taskOverview(tasks):''}
+        ${phases().length?phaseSection:''}
+        ${handoffPanel()}
         <section class="recent-section">
           <div class="section-header"><h2>最近变化</h2><button class="text-link" type="button" data-action="goto-history">全部历史 ↗</button></div>
           ${recent.length ? `<div class="panel recent-panel">${recent.map(event => `<div class="recent-row"><span class="recent-dot"></span><span>${esc(types[event.type] || event.type)}<span class="muted">${esc(short(summary(event), 95))}</span></span><span class="date">${esc(time(event.createdAt))}</span></div>`).join('')}</div>` : '<div class="panel recent-panel"><div class="recent-row"><span class="recent-dot"></span><span>还没有历史记录。<span class="muted">第一次保存后，这里会出现可追溯的变化。</span></span><span class="date">—</span></div></div>'}
         </section>
       </div>
       <aside class="overview-side">
+        <button class="panel check-link" type="button" data-view="checks"><strong>项目检查 · ${data.issues?.length || 0}</strong><span>${esc(data.issues?.[0]?.message || '暂无待核对项')} ↗</span></button>
         <section class="panel next-panel">
-          <div class="panel-kicker">NEXT / 下一步<span>${nextTask?.status === 'running' ? '正在推进' : '按当前状态'}</span></div>
-          ${nextTask ? `<button class="next-task" type="button" data-action="edit-task" data-id="${esc(nextTask.taskId)}"><span class="task-id">${esc(nextTask.taskId)} · ${esc(phaseName(nextTask))}</span><strong>${esc(short(nextTask.goal, 96))}</strong><small><span>${nextTask.acceptanceCriteria?.length || 0} 条完成条件</span><span>打开任务 ↗</span></small></button>` : `<div class="panel-empty-copy"><p>${tasks.length ? '当前实施任务均已完成。' : '当前还没有实施任务。'}</p>${button('新增任务 ＋', 'new-task', disabled(), 'compact quiet')}</div>`}
+          <div class="panel-kicker">NEXT / 下一步<span>${esc(stats.reason || '按当前状态')}</span></div>
+          ${nextTask ? `<button class="next-task" type="button" data-action="edit-task" data-id="${esc(nextTask.taskId)}"><span class="task-id">${esc(nextTask.taskId)} · ${esc(phaseName(nextTask))}</span><strong>${esc(short(nextTask.goal, 96))}</strong><small><span>${nextTask.acceptanceCriteria?.length || 0} 条完成条件</span><span>打开任务 ↗</span></small></button>` : `<div class="panel-empty-copy"><p>${esc(stats.reason||'暂无可执行任务。')}</p>${button('新增任务 ＋', 'new-task', disabled(), 'compact quiet')}</div>`}
         </section>
         <section class="panel focus-panel">
           <div class="panel-kicker">DISCUSS / 待讨论<span>${proposed.length} 项</span></div>
@@ -780,7 +1103,7 @@
     const numbers = (data.tasks || []).map(task => matcher.exec(task.taskId)).filter(Boolean).map(match => Number(match[1]));
     let number = Math.max(0, ...numbers) + 1;
     let candidate = prefix + String(number).padStart(2, '0');
-    const used = new Set((data.tasks || []).map(task => task.taskId));
+    const used = new Set(data.reservedTaskIds || data.tasks.map(task=>task.taskId));
     while (used.has(candidate)) {
       number += 1;
       candidate = prefix + String(number).padStart(2, '0');
@@ -791,10 +1114,11 @@
   function tasksPage() {
     const total = implementation().length;
     if (phaseFilter && !phases().some(item => item.id === phaseFilter) && phaseFilter !== '__unassigned') phaseFilter = '';
-    const phaseOptions = phases().map(item => `<option value="${esc(item.id)}" ${phaseFilter === item.id ? 'selected' : ''}>${esc(item.name || item.id)}</option>`).join('');
+    const phaseOptions= phases().map(item => `<option value="${esc(item.id)}" ${phaseFilter === item.id ? 'selected' : ''}>${esc(item.name || item.id)}</option>`).join('');
     return heading('WORK / 02', '任务看板', '点开任务即可查看、修改或推进。完成条件与依据会随任务一起保留，辅助任务不进入实施进度。', button('＋ 新增任务', 'new-task', disabled(), 'primary')) + `
     <div class="toolbar">
       <input class="search" id="task-search" aria-label="搜索任务" placeholder="搜索任务、编号或内容…" value="${esc(taskSearch)}">
+      <select id="task-flow" aria-label="筛选任务状态">${[['all','全部状态'],['blocked','受阻'],['review','待验收'],['milestone','里程碑'],['pending','待办'],['running','进行中'],['completed','已完成']].map(([v,l])=>`<option value="${v}"${selected(taskFlow,v)}>${l}</option>`).join('')}</select>
       <select id="phase-filter" aria-label="筛选阶段"><option value="">全部阶段</option>${phaseOptions}${phases().length ? `<option value="__unassigned" ${phaseFilter === '__unassigned' ? 'selected' : ''}>未分阶段</option>` : ''}</select>
       <div class="tabs">${[['list', '任务列表'], ['board', '状态看板']].map(([key, label]) => `<button type="button" data-action="task-layout" data-id="${key}" class="${taskLayout === key ? 'active' : ''}">${label}</button>`).join('')}</div>
       <label class="summary-count"><input id="show-admin" type="checkbox" ${showAdmin ? 'checked' : ''}> 显示辅助任务</label>
@@ -806,6 +1130,7 @@
   function filteredTasks() {
     let tasks = [...(data.tasks || [])];
     if (!showAdmin) tasks = tasks.filter(task => !isAdmin(task));
+    if (taskFlow!=='all') tasks=tasks.filter(t=>taskFlow==='milestone'?t.milestone:(t.flow||t.status)===taskFlow);
     if (phaseFilter === '__unassigned') tasks = tasks.filter(task => !phaseOf(task));
     else if (phaseFilter) tasks = tasks.filter(task => phaseOf(task)?.id === phaseFilter);
     const query = taskSearch.trim().toLowerCase();
@@ -834,17 +1159,17 @@
     if (taskLayout === 'list') {
       container.innerHTML = `<div class="task-list">${tasks.map(task => `<button class="task-row task-${esc(task.status)}" type="button" data-action="edit-task" data-id="${esc(task.taskId)}" title="${esc(task.goal)}">
         <span class="task-id">${esc(task.taskId)}</span>
-        <span class="task-main"><strong>${esc(task.goal)}</strong><small>${esc(phaseName(task))}${isAdmin(task) ? ' · <span class="task-admin">辅助任务</span>' : ''}</small></span>
+        <span class="task-main"><strong>${task.milestone?'◆ ':''}${esc(task.goal)}</strong><small>${esc(phaseName(task))} · 优先级 ${task.priority||3}${task.unmet?.length?' · 等待 '+esc(task.unmet.join('、')):''}${isAdmin(task) ? ' · <span class="task-admin">辅助任务</span>' : ''}</small></span>
         <span class="task-cond"><b>${task.acceptanceCriteria?.length || 0}</b> 条条件</span>
         <span class="task-owner">${esc(ownerName(task))}</span>
-        <span class="task-status">${pill(task.status)}</span>
+        <span class="task-status">${pill(task.flow||task.status)}</span>
         <span class="task-arrow" aria-hidden="true">↗</span>
       </button>`).join('')}</div>`;
       return;
     }
     container.innerHTML = `<div class="kanban">${['pending', 'running', 'completed'].map(status => {
       const list = tasks.filter(task => task.status === status);
-      return `<section class="column"><div class="column-heading"><span class="status-dot ${status}"></span><strong>${names[status]}</strong><span class="count">${list.length}</span></div>${list.length ? list.map(task => `<button class="task-card" type="button" data-action="edit-task" data-id="${esc(task.taskId)}"><div class="task-top"><span>${esc(task.taskId)}</span><span class="task-tag">${esc(phaseName(task))}${isAdmin(task) ? ' · 辅助' : ''}</span></div><h3>${esc(task.goal)}</h3><div class="meta"><span>${task.acceptanceCriteria?.length || 0} 条完成条件</span><span class="owner">${esc(ownerName(task))}</span></div></button>`).join('') : '<div class="empty column-empty">这里还没有任务</div>'}</section>`;
+      return `<section class="column"><div class="column-heading"><span class="status-dot ${status}"></span><strong>${names[status]}</strong><span class="count">${list.length}</span></div>${list.length ? list.map(task => `<button class="task-card" type="button" data-action="edit-task" data-id="${esc(task.taskId)}"><div class="task-top"><span>${esc(task.taskId)}</span><span class="task-tag">${esc(phaseName(task))}${isAdmin(task) ? ' · 辅助' : ''}</span></div><h3>${task.milestone?'◆ ':''}${esc(task.goal)}</h3>${pill(task.flow||task.status)}<div class="meta"><span>${task.acceptanceCriteria?.length || 0} 条完成条件</span><span class="owner">${esc(ownerName(task))}</span></div></button>`).join('') : '<div class="empty column-empty">这里还没有任务</div>'}</section>`;
     }).join('')}</div>`;
   }
 
@@ -855,6 +1180,30 @@
     return `${item?.criterion || '完成依据'}：${value}`;
   }
 
+  function planFields(task={},locked=false) {
+    const phaseId=task.phaseId ?? (phaseFilter==='__unassigned' || task.taskId ? '' : phaseFilter);
+    const flag=(id,label,value)=>`<label class="plan-check"><input type="checkbox" id="plan-${id}"${value?' checked':''}> ${label}</label>`;
+    const known = (data.tasks||[]).filter(t=>t.taskId!==task.taskId);
+    const deps=task.dependsOn||[];
+    const choices=[...known,...deps.filter(id=>!known.some(t=>t.taskId===id)).map(taskId=>({taskId,goal:'已收起'}))];
+    return `<fieldset class="plan-fields" ${locked?'disabled':''}><legend>安排与依赖</legend>
+      <div class="plan-grid">
+        ${field('阶段',`<select id="plan-phase"><option value="">未分阶段</option>${phases().map(p=>`<option value="${esc(p.id)}"${selected(phaseId,p.id)}>${esc(p.name)}</option>`).join('')}</select>`)}
+        ${field('优先级',`<select id="plan-priority">${[5,4,3,2,1].map(n=>`<option value="${n}"${selected(task.priority||3,n)}>${n} ${n===5?'· 最高':n===3?'· 普通':n===1?'· 最低':''}</option>`).join('')}</select>`)}
+        ${field('任务权重',`<input type="number" min="0.01" max="100000" step="any" value="${esc(task.weight??1)}" id="plan-weight">`)}
+      </div>
+      <div class="plan-checks">${flag('milestone','里程碑',task.milestone)}${flag('admin','辅助任务',task.isAdministrative)}${flag('review','待验收',task.review && task.status!=='completed')}</div>
+      ${field('阻塞原因',`<input id="plan-block" maxlength="1000" placeholder="留空表示没有额外阻塞" value="${esc(task.blockReason||'')}">`)}
+      ${choices.length?`<details class="dependencies"><summary>前置任务 · 已选 ${deps.length} 项</summary><div>${choices.map(t=>`<label class="plan-check"><input type="checkbox" data-dependency="${esc(t.taskId)}"${deps.includes(t.taskId)?' checked':''}> ${esc(t.taskId)} · ${esc(short(t.goal,60))}</label>`).join('')}</div></details>`:''}
+      ${task.unmet?.length?`<p class="warn">等待完成 ${esc(task.unmet.join('、'))}</p>`:''}
+    </fieldset>`;
+  }
+  function getPlan() {
+    return {phaseId:$('#plan-phase').value||null,priority:Number($('#plan-priority').value),weight:Number($('#plan-weight').value),
+      administrative:$('#plan-admin').checked,milestone:$('#plan-milestone').checked,review:$('#plan-review').checked,
+      blockReason:$('#plan-block').value.trim(),dependsOn:$$('[data-dependency]:checked').map(n=>n.dataset.dependency)};
+  }
+
   function editTask(id) {
     const task = (data.tasks || []).find(item => item.taskId === id);
     if (!task) return;
@@ -862,12 +1211,13 @@
     const locked = !editable() || !own || task.status === 'completed';
     let actions = button('关闭', 'close-editor', '', 'quiet');
     if (editable()) {
+      if (task.status!=='running') actions+=button('移入回收站','trash-task','','quiet warn');
       if (task.status === 'completed') actions += button('重新打开', 'reopen-task-dialog', '', 'quiet');
       else if (!own) actions += button('收回任务', 'release-task-dialog', '', 'quiet');
       else {
-        if (task.status === 'pending') actions += button('开始任务', 'start-task', '', 'quiet');
+        if (task.status === 'pending' && !['review','blocked'].includes(task.flow)) actions += button('开始任务', 'start-task', '', 'quiet');
         if (task.status === 'running') actions += button('退回待办', 'release-task-dialog', '', 'quiet');
-        actions += button('登记完成', 'complete-task-dialog', '', 'quiet') + button('保存修改', 'save-task', '', 'primary');
+        actions += button('登记完成', 'complete-task-dialog', task.flow==='blocked'?' disabled':'', 'quiet') + button('保存修改', 'save-task', '', 'primary');
       }
     }
     const completion = (task.completionEvidence || []).length
@@ -875,10 +1225,11 @@
       : '';
     const phaseText = phaseOf(task) ? `阶段：${phaseOf(task).name}` : '未分阶段';
     openDialog(task.taskId, editable() ? '任务详情与修改' : '任务详情', `
-      <div class="drawer-meta">${pill(task.status)}${isAdmin(task) ? '<span class="pill gray">辅助任务</span>' : ''}<small>${esc(phaseText)} · 承接者：${esc(ownerName(task))} · 任务第 ${task.version} 版</small></div>
+      <div class="drawer-meta">${pill(task.flow||task.status)}${isAdmin(task) ? '<span class="pill gray">辅助任务</span>' : ''}<small>${esc(phaseText)} · 承接者：${esc(ownerName(task))} · 任务第 ${task.version} 版</small></div>
       ${task.status === 'completed' ? '<div class="note-box">已完成任务保留验收记录。如需调整，请先重新打开并说明原因。</div>' : !own ? '<div class="note-box">此任务已有承接者。你可以查看；如需调整，请先收回任务并说明原因。</div>' : ''}
       ${field('任务说明', `<textarea id="task-goal" ${locked ? 'readonly' : ''}>${esc(task.goal)}</textarea>`)}
       ${field('完成条件', `<textarea class="criteria-area" id="task-criteria" ${locked ? 'readonly' : ''}>${esc((task.acceptanceCriteria || []).join('\n'))}</textarea>`, '每行一条，说明怎样判断这项任务完成。')}
+      ${planFields(task,locked)}
       ${!locked ? field('修改说明（选填）', '<input id="task-reason" placeholder="这次调整的原因…">') : ''}
       ${completion}
     `, actions, { mode: 'task', task });
@@ -887,6 +1238,7 @@
   function taskInputChanged() {
     if (!dialogContext?.task || !$('#task-goal') || !$('#task-criteria')) return false;
     return $('#task-goal').value.trim() !== String(dialogContext.task.goal || '').trim()
+      || currentDialogSnapshot()!==dialogBaseline
       || JSON.stringify(lines($('#task-criteria').value)) !== JSON.stringify(dialogContext.task.acceptanceCriteria || []);
   }
 
@@ -926,6 +1278,7 @@
       ${field('任务编号', `<input id="new-task-id" value="${esc(nextTaskId())}" autocomplete="off">`, `默认使用当前项目的编号前缀「${taskPrefix()}」，可以修改，但不能与已有任务重复。`)}
       ${field('任务说明', '<textarea id="new-task-goal" placeholder="要完成什么？依赖哪些已有结果？"></textarea>')}
       ${field('完成条件', '<textarea class="criteria-area" id="new-task-criteria" placeholder="每行一条完成条件…"></textarea>', '至少写一条。完成后需要逐条填写依据。')}
+      ${planFields()}
     `, button('取消', 'close-editor', '', 'quiet') + button('创建任务', 'create-task', '', 'primary'), { mode: 'new-task' });
   }
 
@@ -936,8 +1289,8 @@
     if (!taskId) { formError('请填写任务编号。'); return; }
     if (!goal) { formError('请填写任务说明。'); return; }
     if (!criteria.length) { formError('请至少填写一条完成条件。'); return; }
-    if ((data.tasks || []).some(task => task.taskId === taskId)) { formError('这个任务编号已经存在，请换一个。'); return; }
-    return performChange({ action: 'create-task', expectedRevision: dialogContext.revision, taskId, goal, acceptanceCriteria: criteria }, { key: dialogContext.key });
+    if (data.reservedTaskIds?.includes(taskId) || data.tasks.some(task => task.taskId === taskId)) { formError('这个任务编号已经存在，请换一个。'); return; }
+    return performChange({ action: 'create-task', expectedRevision: dialogContext.revision, taskId, goal, acceptanceCriteria: criteria, options:getPlan() }, { key: dialogContext.key });
   }
 
   function taskBase() {
@@ -964,7 +1317,7 @@
       invalidated: { title: '已撤销', note: '不再作为当前方向，但记录继续保留以便追溯。' }
     };
     const groups = decisionFilter === 'all' ? ['proposed', 'accepted', 'invalidated'] : [decisionFilter];
-    const card = item => `<article class="decision-card" data-tone="${esc(item.status)}">${pill(item.status)}<h3>${esc(item.subject)}</h3><p>${esc(item.decision)}</p><div class="decision-foot"><span>更新于 ${esc(time(item.updatedAt))} · ${item.evidence?.length || 0} 条依据</span>${button('查看 / 修改', 'edit-decision', `data-id="${esc(item.decisionId)}"`, 'compact quiet')}</div></article>`;
+    const card = item => `<article class="decision-card" data-tone="${esc(item.status)}">${pill(item.status)}<h3>${esc(item.subject)}</h3><p>${esc(short(item.decision,300))}${item.excerpt&&item.decision?.length>=120?'…':''}</p><div class="decision-foot"><span>更新于 ${esc(time(item.updatedAt))} · ${item.evidenceCount ?? item.evidence?.length ?? 0} 条依据</span>${button('查看 / 修改', 'edit-decision', `data-id="${esc(item.decisionId)}"`, 'compact quiet')}</div></article>`;
     return heading('CONSENSUS / 03', '讨论与决定', '待讨论的建议与已确认的方向分开记录。只有确认并填写依据的内容，才会进入共同方向。', button('＋ 新增议题', 'new-decision', disabled(), 'primary')) + `
       <div class="toolbar">
         <div class="tabs">${[['all', '全部'], ['proposed', '待讨论'], ['accepted', '已确认'], ['invalidated', '已撤销']].map(([status, label]) => `<button type="button" data-action="decision-filter" data-id="${status}" class="${decisionFilter === status ? 'active' : ''}">${label}<b>${counts[status]}</b></button>`).join('')}</div>
@@ -974,12 +1327,19 @@
         const items = list.filter(item => item.status === status);
         if (!items.length && decisionFilter !== 'all') return `<div class="empty">此分类暂无议题。切换到“全部”可查看其他内容。</div>`;
         if (!items.length) return '';
-        return `<section class="decision-group" data-tone="${status}"><div class="group-head"><div class="group-title"><i></i><h2>${meta[status].title}</h2><b>${items.length}</b></div><p>${meta[status].note}</p></div><div class="decision-grid">${items.map(card).join('')}</div></section>`;
+        return `<section class="decision-group" data-tone="${status}"><div class="group-head"><div class="group-title"><i></i><h2>${meta[status].title}</h2><b>${items.length}</b></div><p>${meta[status].note}</p></div><div class="decision-grid">${items.slice(0,decisionLimit).map(card).join('')}</div>${items.length>decisionLimit?button('查看更多议题','more-decisions','','quiet compact'):''}</section>`;
       }).join('')}</div>` : emptyState('还没有讨论议题', '把一个尚未确定的问题记下来，先标为待讨论；形成依据后再确认，避免把建议误当成结论。', button('＋ 记录第一个议题', 'new-decision', disabled(), 'primary'))}`;
   }
 
-  function editDecision(id, preset = null) {
-    const decision = id ? (data.decisions || []).find(item => item.decisionId === id) : null;
+  async function editDecision(id, preset = null) {
+    let decision = id ? (data.decisions || []).find(item => item.decisionId === id) : null;
+    if (decision?.excerpt) {
+      const snapshot=data;
+      const detail=await getDetails('decision',{id});
+      if (data!==snapshot || home) return;
+      decision=detail.item;
+    }
+    if(id&&!decision)return toast('请先刷新再查看决定。',true);
     const item = decision || preset || { subject: '', decision: '', evidence: [], status: 'proposed' };
     const evidence = (item.evidence || []).map(value => typeof value === 'string' ? value : JSON.stringify(value)).join('\n');
     openDialog(id || '共同讨论', id ? '查看与修改决定' : '新增议题', `
@@ -1014,6 +1374,7 @@
         if (event.type === 'task_created' || event.type === 'task_released' || event.type === 'task_reopened') tasks.set(event.objectId, 'pending');
         if (event.type === 'task_claimed') tasks.set(event.objectId, 'running');
         if (event.type === 'task_completed') tasks.set(event.objectId, 'completed');
+        if (event.type === 'record_imported' && event.payload?.status) tasks.set(event.objectId,event.payload.status);
         if (event.type === 'task_updated' && event.payload?.after?.status) tasks.set(event.objectId, event.payload.after.status);
       }
       if (event.objectType === 'decision' && !hidden.has(event.objectId) && event.payload?.status) {
@@ -1068,15 +1429,16 @@
   function historyPage() {
     const maximum = Math.max(1, Number(data.revision) || 1);
     const revision = Math.min(maximum, Math.max(1, historyRevision ?? (Number(data.revision) || 1)));
-    const counts = historicalCounts(revision);
-    const list = [...(data.events || [])]
+    const counts = data.historyPage?.counts || historicalCounts(revision);
+    const list = [...(data.historyPage?.events || data.events || [])]
       .filter(event => Number(event.revision) <= revision)
       .sort((a, b) => (Number(b.revision) - Number(a.revision)) || (new Date(b.createdAt) - new Date(a.createdAt)));
-    return heading('TRACE / 04', '历史记录', '拖动时间线查看当时的任务与决定数量；展开事件可以看到修改前后与完成依据。', button('回到最新', 'history-latest', '', 'quiet'))
+    return heading('TRACE / 05', '历史记录', '拖动时间线回看当前可见记录的变化，展开事件查看详情与完成依据。', button('回到最新', 'history-latest', '', 'quiet'))
       + `<section class="panel history-controls">
         <div><strong id="history-version">第 ${revision} 版 ${revision === Number(data.revision) ? '· 当前最新' : '· 历史状态'}</strong><input id="history-slider" type="range" min="1" max="${maximum}" value="${revision}" aria-label="查看历史版本" ${maximum === 1 ? 'disabled' : ''}><div class="intro-row"><span>首次登记</span><span>第 ${Number(data.revision) || 0} 版</span></div></div>
         <div class="history-stats"><span><b>${counts.total}</b>当时任务</span><span><b>${counts.completed}</b>已完成</span><span><b>${counts.decisions}</b>决定</span></div>
       </section>
+      ${data.historyPage?`<div class="toolbar">${button('较新记录','history-prev',historyOffset?'':' disabled','quiet compact')}<small>第 ${historyOffset+1} 至 ${historyOffset+list.length} 条</small>${button('更早记录','history-next',data.historyPage.nextOffset?'':' disabled','quiet compact')}</div>`:''}
       <div class="history-list">${list.length ? list.map(event => {
         const tone = eventTone(event);
         const mark = { green: '✓', amber: '·', red: '↺', blue: '◆', gray: '—' }[tone] || '·';
@@ -1095,10 +1457,11 @@
       description: source.description ?? data?.project?.description ?? '',
       goal: source.goal ?? data?.project?.goal ?? '',
       taskPrefix: source.taskPrefix || 'TASK-',
+      progressMode:source.progressMode||'count',aliases:(source.aliases||[]).join('，'),
       phases: sourcePhases.map(phase => ({
         id: String(phase.id || '').trim(),
         name: String(phase.name || '').trim(),
-        text: String(phase.text || ''),
+        weight:phase.weight??1, text: String(phase.text || ''),
         tasks: [...new Set((Array.isArray(phase.tasks) ? phase.tasks : []).map(String))]
       })),
       administrativeTaskIds: [...adminIds]
@@ -1183,7 +1546,7 @@
         <div class="phase-edit-head"><span class="phase-id">${esc(phase.id || '阶段')}</span><span class="phase-count">${count} 项任务</span><button class="icon-button phase-remove" type="button" data-action="remove-phase" data-id="${index}" aria-label="删除阶段 ${esc(phase.name || phase.id)}">×</button></div>
         <div class="settings-grid">
           <label class="field"><span>阶段名称</span><input data-phase-field="name" data-phase-index="${index}" value="${esc(phase.name)}" placeholder="例如：资料核查"></label>
-          <label class="field"><span>任务归属</span><div class="phase-count-box">${count ? `${count} 项任务已归入此阶段` : '还没有任务归入'}</div></label>
+          <label class="field"><span>阶段权重</span><input type="number" min="0.01" max="100000" step="any" data-phase-field="weight" data-phase-index="${index}" value="${esc(phase.weight??1)}"></label>
           <label class="field settings-wide"><span>阶段说明</span><textarea data-phase-field="text" data-phase-index="${index}" placeholder="说明这个阶段的完成边界；可以留空。">${esc(phase.text)}</textarea></label>
         </div>
       </article>`;
@@ -1210,6 +1573,8 @@
               <label class="field settings-wide"><span>项目名称</span><input id="setting-name" value="${esc(draft.name)}" maxlength="120" placeholder="例如：毕业设计项目"></label>
               <label class="field settings-wide"><span>项目目标</span><textarea id="setting-goal" placeholder="这个项目最终要解决什么？">${esc(draft.goal)}</textarea></label>
               <label class="field settings-wide"><span>项目简介</span><textarea id="setting-description" placeholder="说明对象、范围与协作方式；可以留空。">${esc(draft.description)}</textarea></label>
+              ${field('项目别名',`<input id="setting-aliases" value="${esc(draft.aliases)}" placeholder="多个别名用逗号分隔">`,'插件可用别名接入相同项目。')}
+              ${field('进度方式',`<select id="setting-progress">${[['count','按任务数量'],['weighted','按阶段与任务权重'],['hidden','隐藏百分比']].map(([v,l])=>`<option value="${v}"${selected(draft.progressMode,v)}>${l}</option>`).join('')}</select>`,'加权时先算各阶段完成率，再按阶段权重汇总。未分阶段按权重 1 计入，空阶段不计。')}
               <label class="field"><span>任务编号前缀</span><input id="setting-prefix" value="${esc(draft.taskPrefix)}" maxlength="24" placeholder="TASK-"><small>新建任务会从「${esc(prefix || 'TASK-')}01」开始自动编号。</small></label>
             </div>
           </section>
@@ -1263,6 +1628,8 @@
     if (target.id === 'setting-name') draft.name = target.value;
     else if (target.id === 'setting-goal') draft.goal = target.value;
     else if (target.id === 'setting-description') draft.description = target.value;
+    else if (target.id === 'setting-aliases') draft.aliases=target.value;
+    else if (target.id === 'setting-progress') draft.progressMode=target.value;
     else if (target.id === 'setting-prefix') draft.taskPrefix = target.value;
     else if (target.dataset.phaseField) {
       const index = Number(target.dataset.phaseIndex);
@@ -1317,8 +1684,8 @@
     const cleanedPhases = draft.phases.map((phase, index) => ({
       id: String(phase.id || nextPhaseId()).trim(),
       name: String(phase.name || '').trim(),
-      text: String(phase.text || '').trim(),
-      tasks: [...new Set((phase.tasks || []).filter(taskId => (data.tasks || []).some(task => task.taskId === taskId)))]
+      weight:Number(phase.weight??1), text: String(phase.text || '').trim(),
+      tasks: [...new Set((phase.tasks || []).filter(taskId => data.reservedTaskIds?.includes(taskId) || data.tasks.some(task=>task.taskId===taskId)))]
     }));
     if (!name) {
       formError('请填写项目名称。');
@@ -1353,8 +1720,9 @@
       description: String(draft.description || '').trim(),
       goal: String(draft.goal || '').trim(),
       taskPrefix: prefix,
+      aliases:draft.aliases.split(/[,，]/).map(s=>s.trim()).filter(Boolean),progressMode:draft.progressMode,
       phases: cleanedPhases,
-      administrativeTaskIds: [...new Set((draft.administrativeTaskIds || []).filter(taskId => (data.tasks || []).some(task => task.taskId === taskId)))]
+      administrativeTaskIds: [...new Set((draft.administrativeTaskIds || []).filter(taskId => data.reservedTaskIds?.includes(taskId) || data.tasks.some(task=>task.taskId===taskId)))]
     };
     const revision = settingsRevision ?? data.revision;
     return performChange({ action: 'save-settings', expectedRevision: revision, settings: settingsPayload }, {
@@ -1398,6 +1766,29 @@
       </div>`;
   }
 
+  function getDetails(section,params={}) {
+    return requestJson('/api/details?'+new URLSearchParams({project:currentKey(),section,revision:data.revision,...params}));
+  }
+  let detailRequest=0;
+  async function loadDetails(section) {
+    const snapshot=data,request=++detailRequest;
+    try {
+      const reply=await getDetails(section,section==='history'?{at:historyRevision??data.revision,offset:historyOffset}:{});
+      if (request!==detailRequest || snapshot!==data || home || reply.revision!==snapshot.revision) return;
+      if (section==='history') snapshot.historyPage=reply;
+      else {
+        snapshot.artifacts=reply.artifacts;snapshot.operations=reply.operations;
+        snapshot.contributions=reply.contributions;snapshot.conversations=reply.conversations;
+        const texts=new Map(reply.decisionTexts.map(d=>[d.decisionId,d.decision]));
+        for(const d of snapshot.decisions)if(texts.has(d.decisionId))d.decision=texts.get(d.decisionId);
+        snapshot.deferred.library=false;
+      }
+      if(view===section || section==='library'&&view==='organize') render();
+    } catch(e) {
+      if(request!==detailRequest||snapshot!==data||home||!(view===section||section==='library'&&view==='organize'))return;
+      $('#content').innerHTML=emptyState('需要刷新资料',e.message,button('重新读取','detail-refresh','','quiet'));
+    }
+  }
   function render() {
     if (home || !data) {
       home = true;
@@ -1405,10 +1796,18 @@
       return;
     }
     syncChrome();
-    const renderers = { overview, tasks: tasksPage, decisions: decisionsPage, history: historyPage, rules: rulesPage, settings: settingsPage };
+    const renderers = { overview, library:libraryPage, checks:checksPage, organize:organizePage, tasks: tasksPage, decisions: decisionsPage, history: historyPage, rules: rulesPage, settings: settingsPage };
     if (!VIEWS.includes(view)) view = 'overview';
     $('#breadcrumb-current').textContent = VIEW_LABELS[view];
-    $('#content').innerHTML = renderers[view]();
+    const section=['library','organize'].includes(view)&&data.deferred?.library?'library':
+      view==='history'&&data.deferred?.history&&(data.historyPage?.at!==(historyRevision??data.revision)||data.historyPage?.offset!==historyOffset)?'history':null;
+    if (section) {
+      $('#content').innerHTML='<div class="loading">正在读取当前版本的资料…</div>';
+      void loadDetails(section);return;
+    }
+    $('#content').innerHTML = (data.overview && data.overview.visibility!=='active'?`<div class="note-box">这个项目位于「${shelves[data.overview.visibility]}」，仅供查阅。请在全域项目中恢复后编辑。</div>`:'')+renderers[view]();
+    if (view==='organize') renderRecords();
+    if (view==='library') renderLibrary();
     if (view === 'tasks') columns();
     if (view === 'settings') updateSettingsDirtyUI();
   }
@@ -1431,23 +1830,27 @@
     updateUrl();
     render();
     $('#content').focus({ preventScroll: true });
+    window.scrollTo({top:0,behavior:'instant'});
   }
 
   async function refresh(announce = false) {
     if (home) {
+      if (busy || (!announce && ($('#editor').open || $('[data-project-select]:checked')))) return;
       await loadProjects({ silent: true });
       if (announce) toast(live ? '项目列表已刷新' : (homeError || '无法连接本机服务'), !live);
       return;
     }
-    if (!projectKey || busy) return;
+    if (!projectKey || busy || (!announce && $('[data-record-select]:checked'))) return;
     const key = projectKey;
     try {
-      const latest = await stateRequest(key);
-      if (key !== projectKey) return;
+      const startRevision=data?.revision;
+      const latest = await stateRequest(key,!announce && live && !sourceError ? startRevision : undefined);
+      if (key !== projectKey || busy || startRevision!==data?.revision) return;
+      if (latest?.unchanged) { live=true; connection(); return; }
       if (latest?.needProject) throw new Error('这个项目已经无法读取，请返回全域项目重新选择。');
       const changed = !data || latest.revision !== data.revision || !live || Boolean(sourceError);
       sourceError = '';
-      data = latest;
+      if(changed)data = latest;
       viewMode(latest.readOnly);
       live = true;
       if (!rulesDirty) rulesRevision = data.revision;
@@ -1476,6 +1879,52 @@
 
   async function handleAction(name, id) {
     switch (name) {
+      case 'goto-library': threadId='';libraryQuery='';libraryKind='';return goto('library');
+      case 'new-contribution':return editContribution();
+      case 'edit-contribution':return editContribution(id);
+      case 'save-contribution':return saveContribution();
+      case 'more-library':libraryLimit+=30;return renderLibrary();
+      case 'trash-contribution':if(confirmLeave())return askManage('record','trash',[{kind:'contribution',id:dialogContext.item.contributionId}]);return;
+      case 'copy-ref':{
+        try {await navigator.clipboard.writeText(id);toast('已复制原文位置');}
+        catch {openDialog('原文位置','选择并复制路径',field('路径',`<textarea readonly>${esc(id)}</textarea>`),button('关闭','close-editor'));$('#editor-body textarea').select();}
+        return;
+      }
+      case 'see-admin': showAdmin=true;return goto('tasks');
+      case 'project-shelf':homeShelf=id;return renderHome();
+      case 'record-shelf':recordShelf=id;recordSearch='';return render();
+      case 'project-menu':return projectMenu(id);
+      case 'project-single':return askManage('project',id,[dialogContext.target]);
+      case 'project-batch':return askManage('project',id,id==='undo'?projectUndo:$$('[data-project-select]:checked').map(n=>projects.find(p=>p.key===n.dataset.projectSelect)));
+      case 'record-batch':return askManage('record',id,id==='undo'?recordUndo.items:$$('[data-record-select]:checked').map(n=>({kind:recordKind,id:n.dataset.recordSelect})));
+      case 'trash-task':if (needSaved()) return askManage('record','trash',[{kind:'task',id:dialogContext.task.taskId}]);return;
+      case 'manage-confirm':return applyManage();
+      case 'abandon-operation':{
+        const op=data.operations.find(o=>o.operationId===id&&o.status==='started');
+        if (!op || !editable()) return;
+        return openDialog('核对进行中操作',op.tool,`
+          <p class="note-box">先向原执行者核实操作已停止。确认后将这条记录标为失败，保留原始结果和原因。外部进程不会停止，此项无法撤销。</p>
+          <p>${esc(op.target)}</p><p>${esc(op.actorId || '')} · ${esc(op.createdAt)}</p>
+          ${field('结束原因','<textarea id="abandon-reason" maxlength="3000"></textarea>')}
+          ${field('输入操作编号确认 · '+op.operationId,'<input id="abandon-code" autocomplete="off">')}`,
+          button('取消','close-editor','','quiet')+button('确认已停止并标为失败','confirm-abandon','','primary danger'),
+          {mode:'abandon',op});
+      }
+      case 'confirm-abandon':{
+        const {key,revision,op}=dialogContext;
+        const reason=$('#abandon-reason').value.trim(),confirmation=$('#abandon-code').value.trim();
+        if(!reason || confirmation!==op.operationId) return formError('请填写原因并核对操作编号');
+        return performChange({action:'manage-items',operation:'abandon',reason,confirmation,expectedRevision:revision,
+          items:[{kind:'operation',id:op.operationId}]},{key});
+      }
+      case 'rebind-preview':return previewRebind();
+      case 'rebind-commit':return commitRebind();
+      case 'merge-preview':return previewMerge();
+      case 'merge-commit':return commitMerge();
+      case 'edit-handoff':return editHandoff();
+      case 'open-organize':return goto('organize');
+      case 'save-handoff':return performChange({action:'save-handoff',expectedRevision:dialogContext.revision,
+        handoff:Object.fromEntries(Object.keys(handoffLabels).map(k=>[k,$('#handoff-'+k).value.trim()]))},{key:dialogContext.key});
       case 'go-home': return goHome();
       case 'filter-source': homeSourceFilter = ['all','windows','wsl'].includes(id) ? id : 'all'; return renderHome();
       case 'enter-folder-path': return openDialog('打开项目 / FOLDER','输入项目文件夹路径',field('文件夹完整路径','<input id="folder-path-input" autocomplete="off" placeholder="/home/用户名/项目">','Windows 与已连接的 WSL 路径均可。'),button('取消','close-editor','','quiet')+button('读取文件夹','probe-folder-path','','primary'),{mode:'folder-path'});
@@ -1513,10 +1962,10 @@
       case 'goto-tasks': return goto('tasks');
       case 'goto-history': return goto('history');
       case 'goto-settings': return goto('settings');
-      case 'phase': phaseFilter = id; return goto('tasks');
+      case 'phase': taskFlow='all';taskSearch='';phaseFilter = id; return goto('tasks');
       case 'new-task': return newTask();
       case 'task-layout': taskLayout = id; return render();
-      case 'clear-task-filters': taskSearch = ''; phaseFilter = ''; showAdmin = false; return render();
+      case 'clear-task-filters': taskFlow='all';taskSearch = ''; phaseFilter = ''; showAdmin = false; return render();
       case 'edit-task': return editTask(id);
       case 'close-editor':
         if (!confirmLeave('编辑窗口里有尚未保存的输入。关闭后会丢失，继续吗？')) return;
@@ -1529,7 +1978,7 @@
         const criteria = lines($('#task-criteria').value);
         if (!goal) { formError('请填写任务说明。'); return; }
         if (!criteria.length) { formError('请至少填写一条完成条件。'); return; }
-        return performChange({ ...taskBase(), action: 'update-task', goal, acceptanceCriteria: criteria, reason: $('#task-reason')?.value || '' }, { key: dialogContext.key });
+        return performChange({ ...taskBase(), action: 'update-task', goal, acceptanceCriteria: criteria, options:getPlan(), reason: $('#task-reason')?.value || '' }, { key: dialogContext.key });
       }
       case 'create-task': return createTask();
       case 'start-task':
@@ -1558,9 +2007,13 @@
       }
       case 'new-decision': return editDecision(null);
       case 'edit-decision': return editDecision(id);
-      case 'decision-filter': decisionFilter = id; return render();
+      case 'more-decisions':decisionLimit+=30;return render();
+      case 'decision-filter': decisionLimit=30;decisionFilter = id; return render();
       case 'save-decision': return saveDecision();
-      case 'history-latest': historyRevision = null; return render();
+      case 'detail-refresh':await refresh(true);return render();
+      case 'history-prev':historyOffset=Math.max(0,historyOffset-80);return render();
+      case 'history-next':historyOffset=data.historyPage.nextOffset;return render();
+      case 'history-latest': historyRevision = null;historyOffset=0; return render();
       case 'save-rules': return saveRules();
       case 'add-phase': return addPhase();
       case 'remove-phase': return removePhase(Number(id));
@@ -1582,22 +2035,38 @@
 
   document.addEventListener('input', event => {
     const target = event.target;
+    if (target.id==='library-search') {libraryQuery=target.value;libraryLimit=30;renderLibrary();return;}
+    if (target.id==='record-search') { recordSearch=target.value; renderRecords();return; }
     if (target.id === 'task-search') {
       taskSearch = target.value;
       columns();
     } else if (target.id === 'history-slider') {
-      historyRevision = Number(target.value);
-      render();
-      requestAnimationFrame(() => $('#history-slider')?.focus());
+      historyRevision = Number(target.value);historyOffset=0;
+      clearTimeout(historyTimer);
+      $('#history-version').textContent='第 '+historyRevision+' 版';
+      historyTimer=setTimeout(()=>{if (view==='history' && !home){render();requestAnimationFrame(()=>$('#history-slider')?.focus());}},180);
     } else if (target.id === 'rules-text') {
       markRulesDirty();
-    } else if (['setting-name', 'setting-goal', 'setting-description', 'setting-prefix'].includes(target.id) || target.dataset.phaseField) {
+    } else if (['setting-name', 'setting-goal', 'setting-description', 'setting-prefix','setting-aliases','setting-progress'].includes(target.id) || target.dataset.phaseField) {
       handleSettingsInput(target);
     }
   });
 
   document.addEventListener('change', event => {
     const target = event.target;
+    if (target.id==='library-thread'||target.id==='library-kind') {
+      threadId=$('#library-thread').value;libraryKind=$('#library-kind').value;libraryLimit=30;renderLibrary();return;
+    }
+    if (target.id==='record-kind') {recordKind=target.value;recordSearch='';render();return;}
+    if (target.id==='task-flow') {taskFlow=target.value;columns();return;}
+    if (target.hasAttribute('data-dependency')) $('.dependencies summary').textContent='前置任务 · 已选 '+$$('[data-dependency]:checked').length+' 项';
+    if (target.dataset.selectAll) {
+      const scope=target.dataset.selectAll;
+      $$(`[data-${scope}-select]:not(:disabled)`).forEach(n=>n.checked=target.checked);
+      syncSelection(scope);return;
+    }
+    if (target.hasAttribute('data-project-select')) return syncSelection('project');
+    if (target.hasAttribute('data-record-select')) return syncSelection('record');
     if (target.id === 'phase-filter') {
       phaseFilter = target.value;
       columns();
@@ -1621,7 +2090,7 @@
   $('#editor').addEventListener('cancel', event => {
     if (editorHasPotentialChanges() && !window.confirm('编辑窗口里有尚未保存的输入。关闭后会丢失，继续吗？')) event.preventDefault();
   });
-  $('#editor').addEventListener('close', () => { dialogContext = null; dialogBaseline = null; });
+  $('#editor').addEventListener('close', () => { if (!$('#editor').open) {dialogContext = null; dialogBaseline = null;} });
   $('#refresh').addEventListener('click', () => refresh(true));
   window.addEventListener('beforeunload', event => {
     if (rulesDirty || settingsDirty || editorHasPotentialChanges()) {
@@ -1657,6 +2126,7 @@
         const reply = await stateRequest(projectKey);
         if (reply?.needProject) throw new Error('没有找到这个项目，请从“全域项目”重新选择。');
         receiveState(reply, reply.projectKey || projectKey, { fresh: true });
+        void loadProjects({silent:true}).then(()=>{if(view==='checks'&&!home)render();});
       } catch (error) {
         home = true;
         data = null;

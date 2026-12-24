@@ -4,6 +4,8 @@
 
 Project State Workbench stores tasks, acceptance criteria, decisions, and work records locally so multiple conversations can pick up work on the same project. You can view and edit project state in the browser workbench. AI clients can read it and record progress in conversations with shared state enabled.
 
+**Source version 0.2.0** adds conversation handoffs, a searchable contribution library and a recycle bin. Capture findings and references before defining tasks. Installer downloads follow their own release versions.
+
 ## Download and install
 
 - **Codex · Windows x64**. Install Codex, then double-click the installer. Restart Codex and select **共享状态** in a new conversation. Open **共享状态工作台** from the Windows Start menu. [Download the Codex installer](https://github.com/abcdef-user/project-state-workbench/releases/latest/download/Project-State-Workbench-Setup-windows-x64.exe)

@@ -41,7 +41,7 @@ const CONFIG_DEFAULTS = {
   enabledByDefault: false,
   /** Preset ids whose sessions start enabled. Naming one IS the per-conversation opt-in. */
   defaultOnPresets: ['shared-state'],
-  /** Fixed project id; defaults to the workspace directory name. */
+  /** Optional fixed project id. Otherwise prefer the sole active project. */
   projectId: null,
   /** Injected digest ceiling in code units. */
   digestMaxChars: DIGEST_MAX_CHARS,
@@ -108,7 +108,7 @@ const B = (description) => ({ type: 'boolean', description });
 const ANY = (description) => ({ description });
 const ARR = (description, items = {}) => ({ type: 'array', items, description });
 
-const PROJECT = S('Project id inside this workspace. Defaults to the workspace directory name.');
+const PROJECT = S('Use the existing project id or alias. Specify one if there are several.');
 const WORKSPACE = S("Absolute path of another workspace to address; defaults to this conversation's workspace (or its /shared workspace declaration).");
 const TASK = S('Task id.');
 const REVISION = N('Project revision read from the last surface; writes fail with REVISION_CONFLICT when it moved.');
@@ -121,6 +121,7 @@ const TOOLS = [
     description: 'Read the bounded shared-state surface for this workspace: tasks, observed artifacts, operations, decisions, and recent events. Always read it before starting work another conversation may have begun. Follow pagination with the offsets returned per collection and pass the first page revision as expectedRevision.',
     properties: {
       projectId: PROJECT, workspaceRoot: WORKSPACE, taskId: TASK,
+      view: S('brief for handoff, next step and recent contributions, full for paginated detail.'),
       limit: N('Rows per collection, 1-100 (default 20).'),
       recentEventLimit: N('Recent events, 1-200 (default 30).'),
       offsets: ANY('Per-collection offsets from the previous page.'),
@@ -130,7 +131,7 @@ const TOOLS = [
   },
   {
     name: 'shared_state_apply',
-    description: 'PREFER THIS: apply several shared-state operations in ONE tool call, in order. Reads (`surface`, `getOperation`) and writes may mix, and later operations see earlier ones. Every separate tool call is another model request that re-sends the whole conversation, so a nine-operation registration split across nine calls costs roughly nine times one batched call. The batch is one transaction with one `expectedRevision` check; a failing operation rolls it back unless `continueOnError` is set. Read the state, register the work, and verify the result in a single round trip.',
+    description: 'PREFER THIS: batch reads and writes with expectedRevision. Use inspectProject (section: library or conversations, query), recordContribution (category: finding/document/result/question, title, summary, refs), configureProject (settings.handoff or optional goals and phases) and surface (view: brief) as needed. One transaction unless continueOnError.',
     properties: {
       projectId: PROJECT, workspaceRoot: WORKSPACE,
       expectedRevision: REVISION,
@@ -153,9 +154,10 @@ const TOOLS = [
   },
   {
     name: 'shared_state_create_task',
-    description: 'Create or refresh a task in shared state with explicit acceptance criteria, so another conversation can continue it.',
+    description: 'Create a deliverable in the project overview with acceptance criteria. To revise an existing task, use updateTask in shared_state_apply.',
     properties: {
       projectId: PROJECT, workspaceRoot: WORKSPACE, taskId: TASK,
+      options: ANY('Optional phaseId, weight, milestone, priority (5 highest), dependsOn, blockReason and review.'),
       goal: S('What the task must achieve, one line.'),
       acceptanceCriteria: ARR('Conditions that must hold before completion.', { type: 'string' }),
       expectedRevision: REVISION,
@@ -400,7 +402,7 @@ export function apply(ctx, config) {
           if (name === '') {
             service.setProject(session.id, null);
             digests.delete(session.id);
-            return { kind: 'success', text: '已清除项目声明；使用已配置的项目或工作区目录名。' };
+            return { kind: 'success', text: '已清除项目声明；恢复自动选择项目。' };
           }
           const resolved = service.setProject(session.id, name);
           digests.delete(session.id);

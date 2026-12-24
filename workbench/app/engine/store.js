@@ -19,14 +19,14 @@ function integer(value, name, min, max) {
   return value;
 }
 
-export class StateError extends Error {
-  constructor(code, message, details = {}) {
-    super(message);
-    this.name = "StateError";
-    this.code = code;
-    this.details = details;
-  }
-}
+export { StateError } from './error.js';
+import { StateError } from './error.js';
+import { readBoard, readSettings, patchSettings, saveSettings, planTask, classify, getItem, putItem,
+  assertActive, assertReady, projectList, normalizeName, duplicates, fail, clean, SETTINGS_ID } from './board.js';
+import { listItems, purgeProject, changeItems, visible } from './lifecycle.js';
+import { contributionSchema, record, readContributions, library, conversationLabel } from './contributions.js';
+import { merge } from './merge.js';
+import { summarize } from './surface.js';
 
 const now = () => new Date().toISOString();
 const encode = (value) => JSON.stringify(value ?? null);
@@ -60,9 +60,9 @@ function requireArray(value, name) {
  * model round trip for read + write + verify instead of one per operation.
  */
 export const BATCH_OPS = Object.freeze([
-  "surface", "getOperation",
+  "surface", "getOperation", "inspectProject", "configureProject", "updateTask", "reopenTask", "manageItems",
   "createTask", "claimTask", "releaseTask", "observeArtifact",
-  "recordOperation", "recordDecision", "completeTask",
+  "recordOperation", "recordDecision", "recordContribution", "completeTask",
 ]);
 
 /** Upper bound on one batch, so a single call cannot become an unbounded write. */
@@ -108,7 +108,7 @@ function rowToOperation(row, includeResult = true) {
     status: row.status,
     ...(includeResult && Buffer.byteLength(row.result_json) <= 8192
       ? { result: decode(row.result_json) } : { resultOmitted: true }),
-    resultSize: Buffer.byteLength(row.result_json),
+    resultSize: row.result_size ?? Buffer.byteLength(row.result_json),
     idempotencyKey: row.idempotency_key,
     actorId: row.actor_id,
     revision: row.revision,
@@ -136,6 +136,16 @@ function rowToDecision(row) {
 export class ProjectStateStore {
   /** Non-null only while `applyBatch` owns the transaction. */
   #batch = null;
+  #conversation = null;
+  #initial = new Map();
+
+  // Synchronous scope: never keep the current caller on a shared store after a request.
+  withConversation(label, action) {
+    const previous = this.#conversation;
+    this.#conversation = {...conversationLabel(label),scopeTask:label.scopeTask??null};
+    try { return action(); } finally { this.#conversation=previous; }
+  }
+  setInitialSettings(projectId,settings) { this.#initial.set(projectId,structuredClone(settings)); }
 
   constructor(dbPath = ":memory:") {
     this.dbPath = dbPath === ":memory:" ? dbPath : resolve(dbPath);
@@ -161,6 +171,17 @@ export class ProjectStateStore {
         updated_at TEXT NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS board_items (
+        project_id TEXT NOT NULL REFERENCES projects(project_id),
+        kind TEXT NOT NULL, ref TEXT NOT NULL,
+        visibility TEXT NOT NULL DEFAULT 'active',
+        previous TEXT NOT NULL DEFAULT 'active',
+        options TEXT NOT NULL DEFAULT '{}', changed_at TEXT NOT NULL,
+        PRIMARY KEY(project_id,kind,ref)
+      );
+      CREATE INDEX IF NOT EXISTS idx_visibility ON board_items(project_id,visibility,kind,ref);
+      CREATE TABLE IF NOT EXISTS removed_projects (project_id TEXT PRIMARY KEY, revision INTEGER NOT NULL);
+
       CREATE TABLE IF NOT EXISTS events (
         event_id TEXT PRIMARY KEY,
         project_id TEXT NOT NULL,
@@ -182,6 +203,7 @@ export class ProjectStateStore {
       CREATE INDEX IF NOT EXISTS idx_events_task
         ON events(project_id, task_id, project_revision DESC);
 
+      ${contributionSchema}
       CREATE TABLE IF NOT EXISTS tasks (
         project_id TEXT NOT NULL,
         task_id TEXT NOT NULL,
@@ -256,6 +278,10 @@ export class ProjectStateStore {
   }
 
   #ensureProject(projectId) {
+    if (this.db.prepare('SELECT 1 FROM removed_projects WHERE project_id=?').get(projectId))
+      fail('PROJECT_REMOVED','该项目编号已永久删除，请为新项目选择不同编号');
+    if (!this.#currentRevision(projectId) && projectList(this.db).some(p=>p.aliases.some(a=>normalizeName(a)===normalizeName(projectId))))
+      fail('ALIAS_CONFLICT','这是已有项目的别名，请先选择已有项目');
     const timestamp = now();
     this.db.prepare(`
       INSERT OR IGNORE INTO projects(project_id, revision, created_at, updated_at)
@@ -276,6 +302,10 @@ export class ProjectStateStore {
       eventId, projectId, taskId, actorId, eventType, objectType,
       objectId, encode(payload), idempotencyKey, revision, causedBy, createdAt,
     );
+    if (this.#conversation) {
+      const {conversationId,conversationTitle}=this.#conversation;
+      this.db.prepare('INSERT INTO event_conversations(event_id,conversation_id,title) VALUES(?,?,?)').run(eventId,conversationId,conversationTitle);
+    }
     return { eventId, createdAt };
   }
 
@@ -295,7 +325,8 @@ export class ProjectStateStore {
   }
 
   /** Run one mutation body and bump the project revision; never owns the transaction. */
-  #change(projectId, project, change) {
+  #change(projectId, project, change, allowInactive = false) {
+    if (!allowInactive) assertActive(this.db,projectId,'project',projectId);
     const revision = project.revision + 1;
     const outcome = change(revision) ?? {};
     if (outcome.noChange) return outcome.result;
@@ -304,10 +335,10 @@ export class ProjectStateStore {
     return { ...outcome, revision };
   }
 
-  #mutate(projectId, expectedRevision, change) {
+  #mutate(projectId, expectedRevision, change, allowInactive = false) {
     // Inside applyBatch the transaction is already open and the single
     // optimistic check already ran, so the body runs in place.
-    if (this.#batch !== null) return this.#change(projectId, this.#currentRevision(projectId), change);
+    if (this.#batch !== null) return this.#change(projectId, this.#currentRevision(projectId), change, allowInactive);
     this.#beginImmediate();
     try {
       this.#ensureProject(projectId);
@@ -318,7 +349,7 @@ export class ProjectStateStore {
           actualRevision: project.revision,
         });
       }
-      const result = this.#change(projectId, project, change);
+      const result = this.#change(projectId, project, change, allowInactive);
       this.db.exec("COMMIT;");
       return result;
     } catch (error) {
@@ -361,35 +392,37 @@ export class ProjectStateStore {
     });
     if (this.#batch !== null) throw new StateError("INVALID_INPUT", "applyBatch cannot be nested");
 
-    this.#beginImmediate();
+    const readsOnly = ops.every(o=>['surface','getOperation','inspectProject'].includes(o.op));
+    if (readsOnly) this.db.exec('BEGIN DEFERRED');
+    else this.#beginImmediate();
     try {
-      this.#ensureProject(projectId);
-      const project = this.#currentRevision(projectId);
-      if (expectedRevision !== undefined && expectedRevision !== null && project.revision !== expectedRevision) {
-        throw new StateError("REVISION_CONFLICT", "project state changed; refresh the Surface before writing", {
-          expectedRevision,
-          actualRevision: project.revision,
-        });
-      }
+      const initial = this.#currentRevision(projectId)?.revision ?? 0;
+      if (expectedRevision !== null && initial !== expectedRevision)
+        fail('REVISION_CONFLICT','项目已更新，请刷新后再试',{expectedRevision,actualRevision:initial});
 
       this.#batch = { projectId, expectedRevision };
       const results = [];
       for (const [index, entry] of ops.entries()) {
         const { op, ...args } = entry;
+        const write = !['surface','getOperation','inspectProject'].includes(op);
+        if (continueOnError && write) this.db.exec('SAVEPOINT batch_item');
         try {
+          if (write) this.#ensureProject(projectId);
           results.push({ index, op, ok: true, result: this.#batchOp(op, projectId, args) });
+          if (continueOnError && write) this.db.exec('RELEASE batch_item');
         } catch (error) {
           // Only modelled state failures are survivable; anything the database
           // raised may have left the transaction unusable.
           if (!continueOnError || !(error instanceof StateError)) throw error;
+          if (write) this.db.exec('ROLLBACK TO batch_item; RELEASE batch_item');
           results.push({
             index, op, ok: false,
             error: { code: error.code, message: error.message, details: error.details },
           });
         }
       }
+      const revision = this.#currentRevision(projectId)?.revision ?? 0;
       this.db.exec("COMMIT;");
-      const revision = this.#currentRevision(projectId).revision;
       return {
         projectId,
         revision,
@@ -409,13 +442,186 @@ export class ProjectStateStore {
     if (op === "surface") {
       return this.#readSurface({ taskId: null, ...args, projectId });
     }
+    if (op === "inspectProject") return this.#inspect({...args,projectId});
+    if (op === 'manageItems' && ['purge','abandon'].includes(args.action)) fail('INVALID_INPUT','请单独确认永久删除或结束遗留操作');
     if (op === "getOperation") return this.getOperation({ ...args, projectId });
     // Writes: the batch checked the project revision once, at the start. A
     // per-operation expectedRevision would fight the operations before it.
     return this[op]({ ...args, projectId, expectedRevision: null });
   }
 
-  createTask({ projectId, taskId, goal, acceptanceCriteria = [], actorId = "system", expectedRevision = null }) {
+  mergeProject(params) {
+    const projectId = requireString(params.projectId,'projectId');
+    const actorId = requireString(params.actorId,'actorId');
+    return merge(this,{...params,projectId,actorId},v=>this.#appendEvent(v));
+  }
+
+  resolveProject(requested, fallback) {
+    const entries = projectList(this.db);
+    const name = requireString(requested ?? fallback, 'projectId');
+    if (requested==null && entries.length) {
+      const active = entries.filter(p=>p.visibility==='active');
+      if (active.length===1) return active[0].projectId;
+      fail('PROJECT_CHOICE_REQUIRED',active.length ? '工作区有多个活跃项目，请明确项目编号' : '没有活跃项目，请指定编号查看、恢复或新建项目',
+        {projects:(active.length ? active : entries).slice(0,40),total:active.length || entries.length});
+    }
+    const exact = entries.find(p=>p.projectId===name);
+    if (exact) return name;
+    const match = entries.filter(p=>p.aliases.some(a=>normalizeName(a)===normalizeName(name)));
+    if (match.length===1) return match[0].projectId;
+    if (match.length>1) fail('PROJECT_CHOICE_REQUIRED','别名不唯一，请明确项目编号');
+    return name;
+  }
+
+  inspectProject(params) {
+    this.db.exec('BEGIN DEFERRED');
+    try {
+      const value = this.#inspect(params);
+      this.db.exec('COMMIT');
+      return value;
+    } catch(error) { this.db.exec('ROLLBACK'); throw error; }
+  }
+
+  #inspect({projectId, section='overview', offset=0, limit=20, kind, visibility, query, conversationId, id, expectedRevision=null}) {
+    projectId = requireString(projectId,'projectId');
+    integer(offset,'offset',0,Number.MAX_SAFE_INTEGER);
+    integer(limit,'limit',1,100);
+    const revision = this.#currentRevision(projectId)?.revision ?? 0;
+    if (expectedRevision!==null && expectedRevision!==revision) fail('REVISION_CONFLICT','项目已更新，请重新读取');
+    const header = {projectId,revision};
+    if (['library','conversations'].includes(section)) {
+      const result=library(this.db,projectId,{section,kind,query,conversationId,id,offset,limit});
+      // Fetch evidence only on a direct, visible record lookup. Operation
+      // results retain their own paged reader even in this view.
+      if (section==='library' && id && kind && limit===1 && result.items.length) {
+        const detail = {
+          decision:['decisions','decision_id',rowToDecision],
+          task:['tasks','task_id',rowToTask],
+          artifact:['artifacts','path',rowToArtifact],
+          operation:['operations','operation_id',row=>rowToOperation(row,false)]
+        };
+        if (Object.hasOwn(detail,kind)) {
+          const [table,key,format]=detail[kind];
+          const row=this.db.prepare('SELECT * FROM '+table+' WHERE project_id=? AND '+key+'=?').get(projectId,id);
+          Object.assign(result.items[0],format(row));
+        }
+      } else result.items=result.items.map(row=>summarize({
+        ...row,...(row.summary?.length>400?{summary:row.summary.slice(0,400)+'…',excerpt:true}:{})
+      },3072));
+      return {...header,...result};
+    }
+    if (section==='items') return {...header,...listItems(this.db,projectId,{kind,visibility,offset,limit})};
+    const {overview,settings,issues,index} = readBoard(this.db,projectId,this.#initial.get(projectId));
+    const page = rows => ({...header,items:rows.slice(offset,offset+limit),total:rows.length,
+      nextOffset:offset+limit<rows.length?offset+limit:null});
+    if (section==='checks') {
+      const matches = duplicates(projectList(this.db)).get(projectId);
+      if (matches) issues.push({code:'similarProject',message:'同一工作区存在相似名称，请核对后再合并',matches});
+      return page(issues);
+    }
+    if (section==='settings') return {...header,settings};
+    if (section!=='overview') fail('INVALID_INPUT','未知视图');
+    const {phases,milestones,...stats} = overview.progress;
+    const next = index.get(stats.nextTaskId);
+    return {...header,...overview,progress:{...stats,phaseCount:settings.phases.length,milestoneCount:milestones.length},
+      next:next?summarize(next,2048):null,checks:issues.slice(0,3).map(i=>summarize(i,512)),
+      phases:settings.phases.slice(0,10).map(p=>({id:p.id,name:p.name}))};
+  }
+
+  #requireRevision(expectedRevision) {
+    if (!Number.isSafeInteger(this.#batch?.expectedRevision ?? expectedRevision)) fail('REVISION_REQUIRED','请提供已读取的项目版本');
+  }
+
+  recordContribution(params) {
+    const projectId=requireString(params.projectId,'projectId');
+    const actorId=requireString(params.actorId,'actorId');
+    if (params.contributionId!=null) this.#requireRevision(params.expectedRevision);
+    return this.#mutate(projectId,params.expectedRevision,revision=>
+      record(this.db,{...params,actorId,projectId,revision},e=>this.#appendEvent(e)));
+  }
+
+  configureProject({projectId, settings, actorId, expectedRevision=null}) {
+    projectId = requireString(projectId,'projectId');
+    actorId = requireString(actorId,'actorId');
+    this.#requireRevision(expectedRevision);
+    return this.#mutate(projectId,expectedRevision,revision=>{
+      const next = patchSettings(this.db,projectId,settings,actorId,this.#initial.get(projectId));
+      const event = this.#appendEvent({projectId,actorId,objectId:SETTINGS_ID,objectType:'project',eventType:'project_configured',
+        revision,payload:{fields:Object.keys(settings)}});
+      saveSettings(this.db,projectId,next,{actorId,revision,...event});
+      return {eventId:event.eventId,updated:Object.keys(settings)};
+    });
+  }
+
+  manageItems({projectId, actorId, items, action, expectedRevision=null, confirmation, reason}) {
+    projectId = requireString(projectId,'projectId');
+    actorId = requireString(actorId,'actorId');
+    this.#requireRevision(expectedRevision);
+    const project = items?.length===1 && items[0]?.kind==='project' && items[0]?.id===projectId;
+    if (project && action==='purge') {
+      if (this.#batch) fail('INVALID_INPUT','请单独确认永久删除');
+      this.#beginImmediate();
+      try {
+        const result = purgeProject(this.db,projectId,expectedRevision,confirmation);
+        this.db.exec('COMMIT');
+        return result;
+      } catch(error) { this.db.exec('ROLLBACK'); throw error; }
+    }
+    return this.#mutate(projectId,expectedRevision,revision=>{
+      if (revision===1) fail('PROJECT_NOT_FOUND','没有已登记的项目');
+      return changeItems(this.db,{projectId,actorId,action,items,confirmation,revision,reason},v=>this.#appendEvent(v));
+    },project);
+  }
+
+  updateTask(params) { return this.#editTask(params,false); }
+  reopenTask(params) { return this.#editTask(params,true); }
+
+  #editTask({projectId,taskId,actorId,goal,acceptanceCriteria,options={},reason='',expectedTaskVersion,expectedRevision=null}, reopen) {
+    projectId = requireString(projectId,'projectId');
+    taskId = requireString(taskId,'taskId');
+    actorId = requireString(actorId,'actorId');
+    reason = clean(reason,3000,'变更原因',reopen);
+    this.#requireRevision(expectedRevision);
+    return this.#mutate(projectId,expectedRevision,revision=>{
+      assertActive(this.db,projectId,'task',taskId);
+      const before = rowToTask(this.db.prepare('SELECT * FROM tasks WHERE project_id=? AND task_id=?').get(projectId,taskId));
+      if (!before) fail('TASK_NOT_FOUND','任务不存在');
+      if (before.version!==expectedTaskVersion) fail('TASK_VERSION_CONFLICT','任务已更新，请重新读取');
+      if (reopen && before.status!=='completed') fail('INVALID_STATE','只能重新打开已完成任务');
+      if (!reopen && before.status==='completed') fail('TASK_COMPLETED','请先重新打开任务');
+      if (!reopen && before.ownerAgent && before.ownerAgent!==actorId) fail('TASK_OWNED_BY_OTHER','请先由负责人释放任务');
+      const meta = getItem(this.db,projectId,'task',taskId);
+      const info = reopen ? {...meta.options,review:false,blockReason:''} : planTask(this.db,projectId,taskId,options,meta.options);
+      if (info.review) assertReady(this.db,projectId,info);
+      const after = {...before,version:before.version+1,updatedAt:now()};
+      if (reopen) Object.assign(after,{status:'pending',ownerAgent:null,completionEvidence:[]});
+      else {
+        if (goal!==undefined) after.goal=clean(goal,6000,'任务说明',true);
+        if (acceptanceCriteria!==undefined) {
+          after.acceptanceCriteria=requireArray(acceptanceCriteria,'acceptanceCriteria').map(c=>clean(c,4000,'完成条件',true));
+          if (!after.acceptanceCriteria.length || new Set(after.acceptanceCriteria).size!==after.acceptanceCriteria.length)
+            fail('INVALID_INPUT','请填写不重复的完成条件');
+        }
+      }
+      const event = this.#appendEvent({projectId,actorId,taskId,revision,objectType:'task',objectId:taskId,
+        eventType:reopen?'task_reopened':'task_updated',payload:{before,after,reason,options:info}});
+      this.db.prepare(`UPDATE tasks SET goal=?,acceptance_criteria_json=?,status=?,owner_agent=?,completion_evidence_json=?,
+        version=?,updated_at=? WHERE project_id=? AND task_id=?`).run(after.goal,encode(after.acceptanceCriteria),after.status,
+        after.ownerAgent,encode(after.completionEvidence),after.version,after.updatedAt,projectId,taskId);
+      putItem(this.db,projectId,'task',taskId,{...meta,options:info});
+      if (!reopen) this.#classify(projectId,taskId,options,{actorId,revision,...event});
+      return {eventId:event.eventId,task:after};
+    });
+  }
+
+  #classify(projectId,taskId,options,event) {
+    if (!Object.hasOwn(options,'phaseId') && !Object.hasOwn(options,'administrative')) return;
+    const settings = readSettings(this.db,projectId,this.#initial.get(projectId));
+    classify(settings,taskId,options);
+    saveSettings(this.db,projectId,settings,event);
+  }
+
+  createTask({ projectId, taskId, goal, acceptanceCriteria = [], actorId = "system", expectedRevision = null, options = {} }) {
     projectId = requireString(projectId, "projectId");
     taskId = requireString(taskId, "taskId");
     goal = requireString(goal, "goal");
@@ -426,8 +632,10 @@ export class ProjectStateStore {
     return this.#mutate(projectId, expectedRevision, (revision) => {
       const existing = this.db.prepare("SELECT 1 FROM tasks WHERE project_id = ? AND task_id = ?").get(projectId, taskId);
       if (existing) throw new StateError("TASK_EXISTS", `task ${taskId} already exists`);
+      const info = planTask(this.db,projectId,taskId,options);
+      if (info.review) assertReady(this.db,projectId,info);
       const timestamp = now();
-      const { eventId } = this.#appendEvent({
+      const { eventId, createdAt } = this.#appendEvent({
         projectId, taskId, actorId, eventType: "task_created", objectType: "task", objectId: taskId,
         payload: { goal, acceptanceCriteria }, revision,
       });
@@ -437,7 +645,9 @@ export class ProjectStateStore {
           owner_agent, version, completion_evidence_json, created_at, updated_at
         ) VALUES (?, ?, ?, ?, 'pending', NULL, 1, '[]', ?, ?)
       `).run(projectId, taskId, goal, encode(acceptanceCriteria), timestamp, timestamp);
-      return { eventId, taskId, status: "pending" };
+      if (Object.keys(info).length) putItem(this.db,projectId,'task',taskId,{options:info,visibility:'active',previous:'active'});
+      this.#classify(projectId,taskId,options,{actorId,eventId,createdAt,revision});
+      return { eventId, taskId, status: "pending", version:1 };
     });
   }
 
@@ -447,6 +657,8 @@ export class ProjectStateStore {
     agentId = requireString(agentId, "agentId");
 
     return this.#mutate(projectId, expectedRevision, (revision) => {
+      assertActive(this.db,projectId,'task',taskId);
+      assertReady(this.db,projectId,getItem(this.db,projectId,'task',taskId).options,true);
       const row = this.db.prepare("SELECT * FROM tasks WHERE project_id = ? AND task_id = ?").get(projectId, taskId);
       if (!row) throw new StateError("TASK_NOT_FOUND", `task ${taskId} does not exist`);
       if (expectedTaskVersion !== null && row.version !== expectedTaskVersion) {
@@ -486,6 +698,7 @@ export class ProjectStateStore {
       throw new StateError('TASK_VERSION_REQUIRED', 'forced release requires the observed task version');
     }
     return this.#mutate(projectId, expectedRevision, (revision) => {
+      assertActive(this.db,projectId,'task',taskId);
       const row = this.db.prepare('SELECT * FROM tasks WHERE project_id = ? AND task_id = ?').get(projectId, taskId);
       if (!row) throw new StateError('TASK_NOT_FOUND', `task ${taskId} does not exist`);
       if (expectedTaskVersion !== null && row.version !== expectedTaskVersion) {
@@ -513,7 +726,13 @@ export class ProjectStateStore {
     if (typeof summary !== "string") throw new StateError("INVALID_INPUT", "summary must be a string");
 
     return this.#mutate(projectId, expectedRevision, (revision) => {
+      assertActive(this.db,projectId,'task',taskId);
+      assertActive(this.db,projectId,'artifact',path);
       const previous = this.db.prepare("SELECT * FROM artifacts WHERE project_id = ? AND path = ?").get(projectId, path);
+      if (previous) {
+        if (this.#conversation?.scopeTask && previous.task_id!==taskId) fail('SESSION_SCOPE_VIOLATION','此文件登记属于不同范围');
+        assertActive(this.db,projectId,'task',previous.task_id);
+      }
       const eventType = previous && previous.content_hash !== contentHash ? "artifact_changed" : "artifact_observed";
       const { eventId, createdAt } = this.#appendEvent({
         projectId, taskId, actorId, eventType, objectType: "artifact", objectId: path,
@@ -562,6 +781,8 @@ export class ProjectStateStore {
     idempotencyKey = requireString(idempotencyKey, 'idempotencyKey');
 
     return this.#mutate(projectId, expectedRevision, (revision) => {
+      assertActive(this.db,projectId,'task',taskId);
+      assertActive(this.db,projectId,'operation',operationId);
       const own = this.db.prepare('SELECT * FROM operations WHERE project_id = ? AND operation_id = ?').get(projectId, operationId);
       const matches = (row) => row.tool_name === tool && row.target === target
         && row.args_hash === argsHash && row.target_version === targetVersion && row.idempotency_key === idempotencyKey;
@@ -581,8 +802,10 @@ export class ProjectStateStore {
         SELECT * FROM operations
         WHERE project_id = ? AND idempotency_key = ? AND tool_name = ? AND target = ?
           AND args_hash = ? AND target_version IS ? AND status IN ('started', 'succeeded')
+          AND ${visible('operations','operation','operation_id')}
+          AND (? IS NULL OR task_id=?)
         ORDER BY (task_id IS ?) DESC, revision DESC LIMIT 1
-        `).get(projectId, idempotencyKey, tool, target, argsHash, targetVersion, taskId);
+        `).get(projectId, idempotencyKey, tool, target, argsHash, targetVersion, this.#conversation?.scopeTask??null,taskId,taskId);
         if (previous?.status === 'started') {
           throw new StateError('OPERATION_IN_PROGRESS', 'an equivalent operation is already running; advance its operationId', { operationId: previous.operation_id });
         }
@@ -630,6 +853,8 @@ export class ProjectStateStore {
     if (!row || (taskId !== null && row.task_id !== null && row.task_id !== taskId)) {
       throw new StateError('OPERATION_NOT_FOUND', 'operation does not exist in the requested scope');
     }
+    assertActive(this.db,projectId,'operation',operationId);
+    assertActive(this.db,projectId,'task',row.task_id);
     const end = resultOffset + resultLimit;
     return { operation: rowToOperation(row, false), resultJson: row.result_json.slice(resultOffset, end),
       resultOffset, nextResultOffset: end < row.result_json.length ? end : null };
@@ -654,8 +879,14 @@ export class ProjectStateStore {
     }
 
     return this.#mutate(projectId, expectedRevision, (revision) => {
+      assertActive(this.db,projectId,'task',taskId);
+      assertActive(this.db,projectId,'decision',decisionId);
+      if (decisionId===SETTINGS_ID) fail('RESERVED_ID','请通过 configureProject 保存项目设置');
       const previous = this.db.prepare("SELECT * FROM decisions WHERE project_id = ? AND decision_id = ?")
         .get(projectId, decisionId);
+      if (this.#conversation?.scopeTask && (decisionId.endsWith('REGISTRATION-RULES') || previous && previous.task_id!==taskId))
+        fail('SESSION_SCOPE_VIOLATION','此决定属于不同范围');
+      if (previous) assertActive(this.db,projectId,'task',previous.task_id);
       const eventType = previous ? "decision_updated" : "decision_recorded";
       const { eventId, createdAt } = this.#appendEvent({
         projectId, taskId, actorId, eventType, objectType: "decision", objectId: decisionId,
@@ -694,6 +925,7 @@ export class ProjectStateStore {
     if (evidence.length === 0) throw new StateError("EVIDENCE_REQUIRED", "task completion requires evidence");
 
     return this.#mutate(projectId, expectedRevision, (revision) => {
+      assertActive(this.db,projectId,'task',taskId);
       const row = this.db.prepare("SELECT * FROM tasks WHERE project_id = ? AND task_id = ?").get(projectId, taskId);
       if (!row) throw new StateError("TASK_NOT_FOUND", `task ${taskId} does not exist`);
       if (row.status === "completed") {
@@ -709,6 +941,7 @@ export class ProjectStateStore {
         });
       }
 
+      assertReady(this.db,projectId,getItem(this.db,projectId,'task',taskId).options);
       const criteria = decode(row.acceptance_criteria_json, []);
       const covered = new Set(evidence.map((item) => typeof item === "string" ? item : item?.criterion));
       const missing = criteria.filter((criterion) => !covered.has(criterion));
@@ -742,7 +975,7 @@ export class ProjectStateStore {
     }
   }
 
-  #readSurface({ projectId, taskId = null, recentEventLimit = 30, limit = 20, offsets = {}, expectedRevision = null }) {
+  #readSurface({ projectId, view='full', taskId = null, recentEventLimit = 30, limit = 20, offsets = {}, expectedRevision = null }) {
     projectId = requireString(projectId, "projectId");
     if (taskId !== null) taskId = requireString(taskId, "taskId");
     integer(limit, 'limit', 1, 100);
@@ -753,50 +986,86 @@ export class ProjectStateStore {
     if (expectedRevision !== null && (project?.revision ?? 0) !== expectedRevision) {
       throw new StateError('REVISION_CONFLICT', 'state changed between pages; restart pagination');
     }
+    if (!['brief','full'].includes(view)) fail('INVALID_INPUT','读取模式无效');
+    if (view==='brief' && !taskId) {
+      const info = this.#inspect({projectId});
+      const short = (v,n) => typeof v==='string' && v.length>n ? v.slice(0,n)+'…' : v;
+      info.contributions = readContributions(this.db,projectId,{limit:3}).map(c=>({
+        contributionId:c.contributionId,category:c.category,title:short(c.title,100),summary:short(c.summary,160),
+        ref:short(c.refs[0]||'',180),conversationId:c.conversationId}));
+      info.decisions = this.db.prepare(`SELECT decision_id AS decisionId,substr(subject,1,100) AS subject,status,substr(decision,1,160) AS decision
+        FROM decisions d WHERE project_id=? AND decision_id<>'D-PROJECT-SETTINGS' AND decision_id NOT LIKE '%REGISTRATION-RULES'
+        AND ${visible('d','decision','decision_id')} ORDER BY revision DESC LIMIT 2`).all(projectId);
+      info.artifacts = this.db.prepare(`SELECT substr(path,1,200) AS path,substr(summary,1,100) AS summary
+        FROM artifacts a WHERE project_id=? AND ${visible('a','artifact','path')} ORDER BY revision DESC LIMIT 2`).all(projectId);
+      info.recentWork=short(info.recentWork,240);
+      info.goal = short(info.goal,500);
+      info.description = short(info.description,240);
+      info.handoff = Object.fromEntries(Object.entries(info.handoff).map(([k,v])=>[k,short(v,400)]));
+      return { ...summarize(info,10000), view };
+    }
     if (!project) {
       return boundSurface({
         projectId, revision: 0, generatedAt: now(), task: null, tasks: [], artifacts: [],
-        operations: [], decisions: [], recentEvents: [],
+        operations: [], decisions: [], contributions: [], recentEvents: [],
       }, offsets, Object.fromEntries(COLLECTIONS.map((key) => [key, false])));
     }
 
+    const {index,overview} = readBoard(this.db,projectId,this.#initial.get(projectId),!!taskId);
+    const enrich = row => row ? {...index.get(row.task_id),...rowToTask(row)} : null;
+    if (view==='brief') {
+      const task = index.get(taskId);
+      return {projectId,revision:project.revision,visibility:overview.visibility,view,
+        task:task?.visibility==='active'?summarize(task,4096):null};
+    }
     const more = {};
     const page = (key, rows, size = limit) => {
       more[key] = rows.length > size;
       return rows.slice(0, size);
     };
     const taskRows = page('tasks', this.db.prepare(`SELECT * FROM tasks WHERE project_id = ? AND (? IS NULL OR task_id = ?)
+      AND ${visible('tasks','task','task_id')}
       ORDER BY updated_at DESC, task_id LIMIT ? OFFSET ?`).all(projectId, taskId, taskId, limit + 1, offsets.tasks));
     const artifacts = this.db.prepare(`
       SELECT * FROM artifacts
       WHERE project_id = ? AND (? IS NULL OR task_id IS NULL OR task_id = ?)
+      AND ${visible('artifacts','artifact','path')}
       ORDER BY revision DESC, path LIMIT ? OFFSET ?
     `).all(projectId, taskId, taskId, limit + 1, offsets.artifacts);
     // Staleness uses the actual target record, never the possibly paginated artifact list.
     const operations = this.db.prepare(`
-      SELECT o.*, a.content_hash AS current_hash FROM operations o
+      SELECT o.operation_id,o.task_id,o.tool_name,o.target,o.args_hash,o.target_version,o.status,o.idempotency_key,
+        o.actor_id,o.revision,o.event_id,o.created_at,length(CAST(o.result_json AS BLOB)) AS result_size,
+        a.content_hash AS current_hash FROM operations o
       LEFT JOIN artifacts a ON a.project_id = o.project_id AND a.path = o.target
       WHERE o.project_id = ? AND (? IS NULL OR o.task_id IS NULL OR o.task_id = ?)
+      AND ${visible('o','operation','operation_id')}
       ORDER BY o.revision DESC, o.operation_id LIMIT ? OFFSET ?
     `).all(projectId, taskId, taskId, limit + 1, offsets.operations);
     const decisions = this.db.prepare(`
       SELECT * FROM decisions
       WHERE project_id = ? AND (? IS NULL OR task_id IS NULL OR task_id = ?)
+      AND ${visible('decisions','decision','decision_id')} AND decision_id<>'D-PROJECT-SETTINGS'
       ORDER BY revision DESC, decision_id LIMIT ? OFFSET ?
     `).all(projectId, taskId, taskId, limit + 1, offsets.decisions);
     const eventRows = this.db.prepare(`
-      SELECT * FROM events
+      SELECT events.*,x.conversation_id,x.title AS conversation_title FROM events LEFT JOIN event_conversations x ON x.event_id=events.event_id
       WHERE project_id = ? AND (? IS NULL OR task_id IS NULL OR task_id = ?)
-      ORDER BY project_revision DESC, event_id LIMIT ? OFFSET ?
-    `).all(projectId, taskId, taskId, recentEventLimit + 1, offsets.recentEvents);
+      AND NOT EXISTS (SELECT 1 FROM board_items b WHERE b.project_id=events.project_id AND b.visibility<>'active'
+        AND ((b.kind=events.object_type AND b.ref=events.object_id) OR (b.kind='task' AND b.ref=events.task_id)))
+      AND (? IS NULL OR object_type NOT IN ('management','merge','project'))
+      ORDER BY project_revision DESC, events.event_id LIMIT ? OFFSET ?
+    `).all(projectId, taskId, taskId, taskId, recentEventLimit + 1, offsets.recentEvents);
     const recentEvents = page('recentEvents', eventRows, recentEventLimit).map((row) => ({
       eventId: row.event_id,
       taskId: row.task_id,
       actorId: row.actor_id,
       type: row.event_type,
+      ...(row.conversation_id?{conversationId:row.conversation_id,conversationTitle:row.conversation_title}:{}),
       objectType: row.object_type,
       objectId: row.object_id,
       payload: (() => {
+        if (row.object_id===SETTINGS_ID) return {settingsUpdated:true};
         const payload = decode(row.payload_json, {});
         if (row.object_type === 'operation' && Object.hasOwn(payload, 'result')) {
           delete payload.result;
@@ -810,17 +1079,21 @@ export class ProjectStateStore {
       createdAt: row.created_at,
     }));
 
-    const tasks = taskRows.map(rowToTask);
+    const tasks = taskRows.map(enrich);
+    const {phases,milestones,...stats} = overview.progress;
     return boundSurface({
       projectId,
       revision: project.revision,
       generatedAt: now(),
-      task: taskId ? rowToTask(this.db.prepare('SELECT * FROM tasks WHERE project_id = ? AND task_id = ?').get(projectId, taskId)) : null,
+      visibility:overview.visibility,
+      ...(!taskId ? {overview:summarize({...overview,progress:stats},6144)} : {}),
+      task: taskId && index.get(taskId)?.visibility==='active' ? enrich(this.db.prepare('SELECT * FROM tasks WHERE project_id = ? AND task_id = ?').get(projectId, taskId)) : null,
       tasks,
       artifacts: page('artifacts', artifacts).map(rowToArtifact),
       operations: page('operations', operations).map((row) => ({ ...rowToOperation(row, false),
         stale: Boolean(row.target_version && row.current_hash && row.current_hash !== row.target_version) })),
       decisions: page('decisions', decisions).map(rowToDecision),
+      contributions:page('contributions',readContributions(this.db,projectId,{taskId,limit:limit+1,offset:offsets.contributions})),
       recentEvents,
     }, offsets, more);
   }

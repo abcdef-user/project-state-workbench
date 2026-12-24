@@ -15,7 +15,9 @@ for await(const line of input){
     let result;
     switch(method){
       case 'catalog':result=manager.catalog();break;
-      case 'state':result=manager.state(args.key);break;
+      case 'details':result=manager.details(args.key,args.options);break;
+      case 'state':result=manager.state(args.key,args.revision);break;
+      case 'manage':result=manager.manage(args);break;
       case 'switch':result=manager.switch(args.key);break;
       case 'open':result=manager.open(args);break;
       case 'create':result=manager.create(args);break;
