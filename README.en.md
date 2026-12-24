@@ -10,7 +10,9 @@ Project State Workbench stores tasks, findings, decisions, and references to pro
 
 [Read the design philosophy](docs/design-philosophy.en.md)
 
-**Source version 0.2.0** adds conversation handoffs, a searchable contribution library and a recycle bin. Capture findings and references before defining tasks. Installer downloads follow their own release versions.
+[Workbench guide](docs/conversations.en.md) · Open a project, find notes, plan tasks, leave a handoff and restore deleted records.
+
+The guide covers source version 0.2.0. Installer features vary by release.
 
 ## Download and install
 

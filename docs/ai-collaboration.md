@@ -1,5 +1,7 @@
 # AI 协作说明
 
+[项目工作台使用指南](conversations.md) · [MCP 调用参考](mcp-workflow.md)
+
 AI 通过 MCP stdio 入口 `node server/src/mcp-server.js` 参与协作。用户需在当前对话中明确开启共享状态，AI 先调用 `project_open_session`，再读取 `project_get_surface` 的摘要。会话令牌仅存内存，调用 `project_close_session` 后失效；后续读写受令牌和任务作用域限制。`actorId` 是自报标签，不是可信身份认证。服务端无法自行核实用户是否真的同意，授权依赖宿主权限和协作纪律。
 
 建议先读状态与版本，再写记录。能合并的写入优先使用 `project_apply_batch`，减少工具往返；任务创建、认领、释放和完成使用对应工具；文件观察、操作结果和决策分别用 `project_observe_artifact`、`project_record_operation`、`project_record_decision` 登记。写入版本号用于处理并发冲突。建议、待确认事项和已确认决策要分开，不要把模型的推测写成事实。记录应包含实际执行动作、验收证据、相关文件哈希和失败信息；只有覆盖每条验收条件后才标记完成。
