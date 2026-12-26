@@ -6,7 +6,7 @@
 
 ## 开始一个对话
 
-1. 由用户在当前对话明确启用共享状态。用工作区的绝对路径打开 `project_open_session`。建议填写简短的 `conversationTitle`，例如“试做与食材选择”。同一个对话断开后如需续接，可使用先前的 `conversationId`。其他对话应使用自己的编号。
+1. 由用户在当前对话明确启用共享状态。用工作区的绝对路径打开 `project_open_session`。建议填写简短的 `conversationTitle`，例如“图 3 归一化复核”。同一个对话断开后如需续接，可使用先前的 `conversationId`。其他对话应使用自己的编号。
 2. 开局简报会返回版本、已记录的目标或近期工作、交接、最近资料和决定、进度与建议下一步。可以用 `brief:false` 省去简报。只查看不会建立新项目或写入对话历史。
 3. 只有一个活跃项目时会自动选中它。多个活跃项目或全部收起时，按返回的候选列表核对编号。可以指定既有别名。名称近似只用于提醒，不能据此自动合并。不同目录可能同名。
 4. 每次使用内存中的新令牌，不能用令牌作对话编号、存入文档或传给另一个对话。用户要求停止共享时调用 `project_close_session`。
@@ -39,8 +39,8 @@
 
 ```json
 [
-  {"op":"recordContribution","category":"document","title":"本周食材清单","summary":"列出了三家市场的品类，价格待复核。","refs":["资料/食材清单.md"]},
-  {"op":"configureProject","settings":{"handoff":{"current":"比较可选食材","next":"核对周末供应情况"}}},
+  {"op":"recordContribution","category":"document","title":"图 3 复现偏差","summary":"第二条曲线峰值偏低，原因待查。","refs":["分析/图3复现记录.md"]},
+  {"op":"configureProject","settings":{"handoff":{"current":"已核对数据版本和横轴单位","next":"比较逐条归一化和共同归一化"}}},
   {"op":"surface","view":"brief"}
 ]
 ```

@@ -10,23 +10,29 @@ Choose a project under **全域项目** (All projects). If it is missing, select
 
 Start with the handoff in **项目总览** (Overview). Check **任务看板** for unfinished tasks, **讨论与决定** for past decisions, **对话与资料** for contributions and references, and **历史记录** for changes.
 
-## Save a note
+## Start with a figure from a paper
 
-Under **对话与资料**, select **记录贡献**. Give the note a title such as “Bamboo shoot tasting,” summarize what worked, and optionally enter the path to the recipe. Select **保存贡献** and search for the title to check the saved entry.
+A researcher reproducing Figure 3 from the published data finds that the first curve matches, but the second peaks too low. The cause remains open.
 
-A note can stand on its own. The task board can stay empty. The workbench shows saved project records and does not automatically capture entire chats.
+Under **对话与资料 → 记录贡献**, enter “Figure 3 discrepancy.” Describe the lower peak and list normalization as a hypothesis to test. Reference the paper, raw data and plotting script. Select **保存贡献** and search for “Figure 3.”
 
-## Plan a deliverable
+## Turn the hypothesis into a task
 
-Open **任务看板** and select **新增任务** or **新增第一项任务**. Describe the task (“Plan weekday dinners for two”) and what counts as done (“List dishes and quantities for two people for Monday through Friday”). Select **创建任务**. Check the new entry on the board and the progress shown in **项目总览**.
+Open **任务看板 → 新增任务** or choose **新增第一项任务** on an empty board. Hold the data and other plotting parameters fixed. Compare scaling each curve by its own maximum with scaling both by a common maximum.
 
-## Leave a handoff
+Request both plots, a table of peak values, reproducible commands and an account of any remaining discrepancy. Select **创建任务** and check **项目总览**.
 
-In **项目总览**, select **更新交接**. Record what is done and what remains. Select **保存交接**.
+## Continue in another conversation
 
-> Monday through Thursday are settled. Friday needs a vegetable dish. Check the bamboo shoot tasting notes and add quantities for two.
+Under **项目总览 → 更新交接**, record the following and select **保存交接**.
 
-To involve AI, enable shared state in a new conversation in the same project folder. Ask it to read the handoff and suggest a Friday dish before changing the menu. After any agreed updates, check the board for task changes and **对话与资料** for new notes.
+> The dataset version and horizontal axis units match the paper. The script uses a common maximum. Per-curve scaling remains untested.
+
+Enable shared state in a new conversation in the same project folder.
+
+> Read “Figure 3 discrepancy” and the handoff. Run the comparison on a copy of the script, preserve the raw data and report any missing files. Distinguish what the comparison shows from what the paper documents.
+
+After reviewing the results, record the chosen method and rationale under **讨论与决定**. A visual match alone cannot establish which method the authors used.
 
 ## Restore an item
 
